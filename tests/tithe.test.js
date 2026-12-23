@@ -23,12 +23,11 @@ module.exports = function run() {
     const s = mk([BIWEEKLY, MONTHLY]);
     const ls = B.titheLandings(s);
     t.is("four landings — three fortnightly plus one monthly", ls.length, 4);
-    t.eq("shares sum to the headline tithe", ls.reduce((a, l) => a + l.share, 0), B.tithe(s), 0.01);
-    // Prorated inside each source, so one source's schedule never distorts
-    // another's contribution.
-    t.eq("the fortnightly source's shares sum to its own monthly tithe",
-      ls.filter(l => l.incomeId === "i1").reduce((a, l) => a + l.share, 0),
-      B.incomeMonthlyAmount(BIWEEKLY) * 0.10, 0.01);
+    t.eq("shares sum to the TITHE row", ls.reduce((a, l) => a + l.share, 0), B.titheDue(s));
+    // This used to spread a smoothed month across the pay days, so 10% of a
+    // $1,000 check read $72.22 in a month with three of them.
+    t.is("each $1,000 check owes $100, however many land",
+      ls.filter(l => l.incomeId === "i1").map(l => l.share).join(","), "100,100,100");
     t.eq("the monthly source keeps its full share", ls.find(l => l.incomeId === "i2").share, 300, 0.01);
     t.is("sorted by pay day", ls.map(l => l.date).join(","),
       "2026-08-01,2026-08-15,2026-08-15,2026-08-29");
@@ -36,14 +35,14 @@ module.exports = function run() {
 
   t.section("This is what the old per-source row got wrong");
   {
-    // It showed `source amount x rate` — $100 for a fortnightly $1,000 source
-    // whose monthly tithe is $216.67 — so ticking every row left most of the
-    // tithe outstanding while the list looked complete.
+    // It showed one $100 row for a source that lands three times this month, so
+    // ticking every row left most of the tithe outstanding while the list
+    // looked complete.
     const s = mk([BIWEEKLY]);
     t.eq("the old single row under-counted", BIWEEKLY.amount * 0.10, 100);
-    t.eq("the new rows total the real monthly tithe",
-      B.titheLandings(s).reduce((a, l) => a + l.share, 0), B.tithe(s), 0.01);
-    t.ok("and the gap was over a hundred dollars", Math.abs(100 - B.tithe(s)) > 100);
+    t.eq("the new rows total what those pay days owe",
+      B.titheLandings(s).reduce((a, l) => a + l.share, 0), 300);
+    t.eq("while the budget still plans on the smoothed month", B.tithe(s), 216.67, 0.01);
   }
 
   t.section("Records under the pre-split id still read, and still clear");
@@ -75,8 +74,8 @@ module.exports = function run() {
     t.eq("nothing outstanding once every pay day is ticked", B.unpaidTithe(mk([BIWEEKLY], [], all)), 0, 0.02);
     const one = { [ls[0].key]: { paid: true, amount: ls[0].share, createdAt: 1 } };
     t.eq("one ticked leaves the rest",
-      B.unpaidTithe(mk([BIWEEKLY], [], one)), B.tithe(mk([BIWEEKLY])) - ls[0].share, 0.02);
-    const lump = { tithe: { paid: true, amount: B.tithe(mk([BIWEEKLY])), createdAt: 1 } };
+      B.unpaidTithe(mk([BIWEEKLY], [], one)), 200);
+    const lump = { tithe: { paid: true, amount: B.titheDue(mk([BIWEEKLY])), createdAt: 1 } };
     t.eq("the one-lump tick covers everything", B.unpaidTithe(mk([BIWEEKLY], [], lump)), 0, 0.02);
   }
 

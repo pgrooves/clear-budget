@@ -51,20 +51,21 @@ Do not propose bank sync, open-banking APIs, forecasting beyond the existing wal
 
 ## 3. The codebase, as it actually is
 
-Single file. `index.html`, ~13,160 lines. Vanilla JS, embedded CSS. **No build step, no bundler, no framework, no npm, no test runner.** Firebase Firestore via **compat CDN scripts** (v10.12.0) — never modular imports. Hosted on GitHub Pages; also opens over `file://`. Offline persistence on (`enablePersistence({ synchronizeTabs: true })`).
+Single file. `index.html`, ~16,400 lines. Vanilla JS, embedded CSS. **No build step, no bundler, no framework, no npm.** The tests are plain Node scripts; see section 6. Firebase Firestore via **compat CDN scripts** (v10.12.0) — never modular imports. Hosted on GitHub Pages; also opens over `file://`. Offline persistence on (`enablePersistence({ synchronizeTabs: true })`).
 
-Six top-level modules, in file order:
+Seven top-level modules, in file order:
 
 |Module        |Responsibility                                                                                                                                     |
 |--------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
 |`Util`        |`esc`, `fmtMoney`, `fmtMonthShort/Long`, `fmtDateShort`, `todayISO`, `currentMonthYM`, `nextMonthYM`, `prevMonthYM`, `daysSince`, `uuid`, `fmtCode`|
 |`DataService` |Firestore read/write/subscribe, `localStorage` household code, `appendTxns` (arrayUnion)                                                           |
-|`BudgetEngine`|**Pure.** All budget math, the cash-flow walk, and the explanation layer. ~1,400 lines; by far the highest-risk module.                            |
-|`DebtEngine`  |**Pure.** `project(debts, opts)`, `simulate` (legacy shim), `principalSplit`, `extraNeededForMonths`, `isRevolving`                                |
+|`BudgetEngine`|**Pure.** All budget math, the cash-flow walk, and the explanation layer. Also `changeTransactions`, the one way the ledger is changed (4.10). ~2,800 lines; by far the highest-risk module.                            |
+|`DebtEngine`  |**Pure.** `project(debts, opts)`, `simulate` (legacy shim), `principalSplit`, `extraNeededForMonths`, `isRevolving`, `applyChanges` (what ledger entries do to a balance)                               |
 |`ImportEngine`|**Pure.** CSV/text parsing, merchant normalization, duplicate detection, recurrence detection                                                      |
+|`SyncEngine`  |**Pure.** What a save sends and how the document is read back (4.11)                                                                                 |
 |`UI`          |All rendering and event binding                                                                                                                    |
 
-**The three engines are deliberately DOM-free** so the logic can be lifted into SwiftUI later. Any proposal that puts DOM access into an engine is rejected on sight.
+**The engines are deliberately DOM-free** so the logic can be lifted into SwiftUI later. Any proposal that puts DOM access into an engine is rejected on sight.
 
 **`HANDOFF.md` is stale.** It describes V33 at ~6,860 lines and a Safe To Spend model that no longer exists. Read it for history and intent only. **The code is the only truth.** Where this prompt and the code disagree, the code wins and the disagreement is itself a finding.
 
@@ -81,22 +82,39 @@ Tabs: `dashboard · log · bills · debts`, plus Settings. `currentTab` defaults
 ### Firestore document shape — `households/{code}`
 
 ```
-settings          { mode, names[], tithePercent, titheEnabled, debtStrategy, exampleFramework }
-income[]          { id, label, amount, dueDateOfMonth, frequency }
-bills[]           { id, label, amount, dueDateOfMonth, frequency, category: "bill"|"savings" }
+settings          { mode, names[], tithePercent, titheEnabled, debtStrategy, exampleFramework,
+                    listOrder: { field: [ids] } }           // order of lists whose rows were edited
+income[]          { id, label, amount, dueDateOfMonth, frequency, secondDay,
+                    nextDate, nextDateSetOn, priorDate }     // real dates: weekly, biweekly, quarterly, yearly
+bills[]           { id, label, amount, dueDateOfMonth, frequency, category: "bill"|"savings",
+                    secondDay, nextDate, nextDateSetOn, priorDate }
 spendingCategories[] { id, label, budgeted, type }
-transactions[]    { id, date, amount, categoryId, categoryType, note, paymentType,
+transactions[]    { id, date, amount /* below zero = refund */, categoryId, categoryType, note, paymentType,
                     cardId, bankId, person, month, source, merchantKey, needsCategory,
-                    createdAt, pending, tickPay }
+                    createdAt, pending, tickPay,
+                    debtApplied,               // what a payment took off its debt
+                    debtAdded, chargedDebtId,  // what a card purchase put on one
+                    minFor, settledIn,         // a tick on a minimum a closed month left
+                    inBalance }                // id of a balanceCheck that already has it
 incomeLog[]       { id, incomeId, label, amount, date, month, person, note, source,
                     createdAt, landingIndex, tithe }
-billsPaid         { "YYYY-MM": { occurrenceKey: { paid, paidDate, amount, source, txnId, createdAt } } }
+billsPaid         { "YYYY-MM": { key: { paid, paidDate, amount, source, txnId, createdAt,
+                    waived, settledIn } } }
+                  // key: an occurrence key, "tithe", "tithe:<incomeId>:<n>", "tithe:late[:n]",
+                  // "credit:<cardId|none>[:n]", or "min:<debtId>" (only when not owed)
 billAmounts       { "YYYY-MM": { occurrenceKey: amount } }   // usage-based overrides
+billOccEdits      { "YYYY-MM": { occurrenceKey: { day, note } } }
+incomeLandingEdits { "YYYY-MM": { landingKey: { amount, day, note } } }
+carryOver         { "YYYY-MM": { bills: { key: { billId, label, amount, date } },
+                    mins: { debtId: { label, amount } }, tithePercent,
+                    spent: { categoryId: amount } } }  // written as a month closes
+creditFrom        "YYYY-MM"                    // first month whose card spending stays owed
 balanceChecks[]   { id, date, amount, createdAt, source }    // observed bank balances
 categoryFunding   { "YYYY-MM": { categoryId: amount } }      // NOT in buildDefaultData; lazily created
 monthlyRollover   { "YYYY-MM": { categoryId: amount } }
 debts[]           { id, label, balance, originalBalance, minimumPayment, interestRate,
-                    dueDateOfMonth, cardId }
+                    dueDateOfMonth, cardId,
+                    balanceSet, balanceSetOn, balanceSetAt }  // the balance as last typed, and when
 creditCards[]     { id, label, debtId }
 banks[]           { id, label }
 importProfiles[]  { ... }
@@ -124,7 +142,8 @@ projectedBalance = anchor.amount
 ```
 
 - `isAfterAnchor(row, anchor)`: date decides; same-day ties break on `createdAt`; a row with no `createdAt` reads as **already absorbed** into the typed balance.
-- `debitSinceAnchor` excludes credit purchases (they don’t touch checking yet) but **includes any `pending` transaction regardless of date**.
+- `debitSinceAnchor` excludes credit purchases (they don’t touch checking yet) and **includes a `pending` transaction whatever its date**, until a balance is confirmed 14 or more days after it (`PENDING_DAYS`). From then on the date decides, because some never post.
+- A row whose `inBalance` is the anchor’s id is already in it. That is the user’s answer to “had it left when you confirmed your balance that day?”.
 - `billPaymentsSinceAnchor` counts ticked bills/savings/tithe that wrote **no** ledger row; records carrying a `txnId` are skipped because the import already wrote a transaction.
 - **Re-anchoring is the reconciliation.** There is deliberately no drift-correcting machinery.
 
@@ -133,7 +152,7 @@ projectedBalance = anchor.amount
 `horizonEvents(s)` builds every dated money movement over a rolling **35-day** horizon (`HORIZON_DAYS`) from `walkStartISO` — today for the current month, the 1st for a browsed past month. `cashFlowOutlook(s)` then walks them:
 
 ```
-start   = projectedBalance − totalReserved
+start   = projectedBalance − totalReserved   // includes money held to pay cards, see 4.6
 safeToSpend    = windowLow  // lowest point from now through the next payday, inclusive
 tightestPoint  = afterLow   // lowest point AFTER that payday, through end of horizon
 monthEndBalance = balance at the last day of currentMonth
@@ -145,14 +164,17 @@ Rules baked into that walk, all deliberate:
 - **The next payday comes from the pay calendar**, not from unlogged income events, so marking a paycheck received can never move Safe To Spend.
 - **The two headline figures split the horizon** at that payday, so they never report the same moment.
 - **Overdue unpaid bills land on today.** Overdue *unlogged income* is deliberately **not** pulled forward — it is surfaced by `overdueIncome()` instead.
-- **Credit is a dated event**, grouped by card, due on the linked debt’s `dueDateOfMonth` in the *following* month (falling back to the 1st), clamped into the horizon rather than dropped.
-- Only **unpaid** obligations are reserved (`unpaidBillsTotal + unpaidTithe + unpaidDebtMins`). Paid ones already left the account and are inside the observed balance.
+- **Credit is a dated event**, grouped by card, due on the linked debt’s `dueDateOfMonth` in the *following* month (falling back to the 1st), clamped into the horizon rather than dropped. Only the part not already set aside is an event. `creditState(s)` is the single source for what is unpaid: payments on the linked debt clear the oldest spending first, and spending from a closed month stays owed until paid (back to `creditFrom`).
+- **A payment on a card counts once.** Spending that falls due on a debt in a month covers that month’s minimum, so only the larger of the two is held back.
+- Only **unpaid** obligations are reserved (`unpaidBillsTotal + unpaidTithe + unpaidDebtMins + carriedTotal`). Paid ones already left the account and are inside the observed balance.
 
 ### 4.3 Income landings and slots
 
-An income `amount` is per-arrival, not per-month. `INCOME_FREQUENCIES` converts (`weekly` 52/12, `biweekly` 26/12, `semimonthly` 2, `monthly` 1, `quarterly` 1/3, `yearly` 1/12). `incomeLandings` produces the actual pay dates in a month; `semimonthly` is a fixed pair, not a 15-day step. Quarterly/yearly contribute their averaged monthly share rather than implying a lump sum.
+An income `amount` is per-arrival, not per-month. `INCOME_FREQUENCIES` converts (`weekly` 52/12, `biweekly` 26/12, `semimonthly` 2, `monthly` 1, `quarterly` 1/3, `yearly` 1/12). `incomeLandings` produces the actual pay dates in a month; `semimonthly` is a fixed pair, not a 15-day step. Quarterly and yearly items, income and bills alike, land whole in the months counted from `nextDate` and nowhere else. Without a date, income counts for nothing yet and a bill still falls due every month, so neither guess flatters Safe To Spend. `totalIncome` and `extraForDebt` use the monthly average; `expectedIncome`, `billsSubtotal` and `totalBudgeted` describe the month itself.
 
-`landingsForMonth` gives **one slot per landing**. An `incomeLog` entry tagged with `landingIndex` claims that slot; untagged entries fill the earliest unclaimed slots in creation order. **More entries than landings is allowed** — a bonus counts as received income with no slot to tick.
+`landingsForMonth` gives **one slot per landing**. An `incomeLog` entry tagged with `landingIndex` claims that slot; untagged entries fill the earliest unclaimed slots in creation order. **More entries than landings is allowed** — a bonus counts as received income with no slot to tick. A `landingIndex` of -1 means “belongs to no pay day” and never fills a slot.
+
+Weekly and fortnightly items count from a real `nextDate`; without one their dates are a guess and the app asks for it. `paycheckSlot` decides which pay day an imported deposit is: the nearest, within half a cycle or five days (`NEAR_DAYS`), **across the month boundary**. A paycheck for the 1st that lands on the 31st is logged under the 1st’s month, so an entry’s `month` can differ from its `date`.
 
 ### 4.4 Tithe
 
@@ -166,17 +188,27 @@ An income `amount` is per-arrival, not per-month. `INCOME_FREQUENCIES` converts 
 
 `BILL_FREQUENCIES` mirrors income. `billOccurrences(s, bill, ym)` yields one tickable occurrence per landing. **Occurrence 0 keeps the bare bill id**; later ones are `billId:n`, so every paid record ever written still resolves. `billAmounts[month][key]` overrides the amount for usage-based bills.
 
+`billSlotForPayment` decides which date a payment is for: the nearest unpaid one, including dates carried over from closed months and dates just across the month boundary. A date ticked by hand with no transaction behind it is that same payment, and the two are linked.
+
 ### 4.6 Funded categories
 
 A budget is an intention, not money. `categoryFunding[month][id]` is what was deliberately set aside. `categoryReserve = max(0, funded − spent)`; `totalReserved` comes off the walk’s starting balance **once**, so spending a funded category lowers balance and reservation together and Safe To Spend holds steady. Uncategorized or unfunded spending bites immediately. `fundedShare` caps at 1.
+
+Buying on a card does not free the money that was set aside for it. Debit spending uses it first, and what is left is held for the card until the card is paid (`creditState().setAside`). `totalUnspent` is the part not spent yet; `totalReserved` is both.
 
 ### 4.7 The month advances itself
 
 `autoAdvancePatch(s)` walks `currentMonth` up to the real month, filling each intervening month’s rollovers (unspent rolls forward — the non-destructive default), bounded at 600 iterations. The New Month overlay is now a review, not a gate.
 
+**What is owed does not lapse.** `monthEndCarry` writes the closed month’s unpaid bills, its debt minimums and its tithe rate to `carryOver`; savings transfers are not carried. `carriedItems` lists what is still owed until each is paid or marked not owed. Tithe is worked out from what was actually received. A missed minimum is worked out live by `debtMinSchedule`: payments settle the oldest month first, a PAID? tick goes to the month it names (`minFor`), and a payment within five days before next month’s due date counts for that one.
+
+Rollovers follow the ledger: changing a closed month’s spending moves the rollovers after it (`rolloverAfter`), except one cleared in the review.
+
 ### 4.8 Debt projection
 
 `DebtEngine.project(debts, { extraPerMonth, extraOnce, startMonth, strategy, decliningMinimums })`. Per month: interest → minimums → extra + cascaded freed minimums + one-off, aimed down the strategy order. Card minimums (`cardId` present ⇒ revolving) **decline as a percentage of balance**, floored at `MIN_FLOOR` 25, when `decliningMinimums` is on (the default). `MAX_MONTHS` 720; anything still standing is reported as `stuck` / `neverPaysOff` with `debtFreeDate: null` rather than a fake date. `simulate()` is a legacy shim over `project()`. `principalSplit()` exposes the underwater case. `extraNeededForMonths()` binary-searches the projection.
+
+`debtProjectionBasis(s)` supplies the options. It adds back what has been paid this month, so logging a payment does not move the date, and leaves out card purchases that will be paid in full when due (`cardSpending`). `observedDebtPace` is net of what went back on the cards.
 
 Order: avalanche = rate DESC, tie-break smaller balance; snowball = balance ASC, tie-break higher rate.
 
@@ -189,6 +221,24 @@ low = (balance + income landing by then) − (money set aside + everything due b
 ```
 
 That claim is a testable invariant. Treat any breakdown that does not sum to the number above it as an S1.
+
+### 4.10 Changing the ledger
+
+Every add, edit and delete of a transaction goes through `BudgetEngine.changeTransactions(s, { add, edit, remove, bills, noTick, learn })`, reached from the UI by `writeTransactions`. It returns one patch with everything that has to move together: the transactions, debt balances, bill ticks, learned merchants and rollovers. **Do not write `transactions` from a screen directly.** The exception is CLEAR LOG, which is a fresh start and leaves debts and rollovers alone.
+
+Debt balances: a payment lowers one, and a purchase on a linked card raises it. A typed balance (`balanceSet`) already holds everything up to that moment, so the balance is always counted again from there, in the order entries were logged. A debt whose balance has not been typed since V63 has no such starting point: changes apply to it directly, only purchases dated today are added, and its card asks the user to type the balance once.
+
+A refund is a transaction with an amount below zero. On debit it goes back in the balance; on a card it comes off the newest unpaid purchases in its category, then the oldest of anything (`openCredit`). It never ticks a bill, and matching compares signed amounts so it is not taken for the purchase it refunds.
+
+### 4.11 Two phones, one document
+
+Screens hand whole lists and maps to `DataService.update`, and `SyncEngine.plan` compares them with what this phone last saw and sends only the difference: rows out (`arrayRemove`), rows in (`arrayUnion`), map entries set or removed by `FieldPath`. Sending a whole list lets a phone that was out of signal wipe out everything the other one did meanwhile.
+
+- `SyncEngine.tidy` reads the document back: one version of each row (the last saved), lists in `settings.listOrder`, and every dated debt balance counted from the ledger (`DebtEngine.recounted`). **The `balance` stored on a dated debt can be out of date; the one the app shows is not.** Read households through `DataService.get()`.
+- A new top-level list or map must be added to `LISTS` or `MAPS` in `SyncEngine`, or it is saved whole.
+- Ticks on a paycheck or a minimum carry an id that says what was ticked, so the same tick on two phones is one entry.
+- A save that stays unconfirmed while the phone is connected makes it reconnect (`watchConfirm`); the library otherwise goes on showing its old copy.
+- The month change is shown at once but saved only when what the phone holds is what the server holds, with nothing waiting to be sent (`DataService.rollMonth`). `carryOver[month].spent` records what the rollovers were worked out from, so a purchase that arrives after its month was closed still comes off them (`lateSpendingPatch`).
 
 -----
 
@@ -203,27 +253,27 @@ That claim is a testable invariant. Treat any breakdown that does not sum to the
 - **Degenerate states.** No anchor at all; a stale anchor months old; zero income; income with no `dueDateOfMonth`; a `frequency` string that matches nothing; more `incomeLog` entries than landings; a debt whose minimum is below its monthly interest; `extraForDebt` negative; a category funded past its target; `currentMonth` in the future or malformed; an empty household straight out of `buildDefaultData`.
 - **`categoryFunding` is absent from `buildDefaultData`.** Confirm every read path tolerates it being undefined and every write path creates it correctly.
 - **Cross-surface consistency.** The same figure appears on the Log hero, the Dashboard, the shortfall overlays, the print report, and the anonymized export. Confirm all of them read `BudgetEngine`, not a local recomputation that has drifted.
-- **Firestore write safety.** `arrayUnion` for appends; read-modify-write clone-the-whole-map for `billsPaid`, `billAmounts`, `categoryFunding`, `monthlyRollover`. A partial nested patch destroys sibling months.
+- **Firestore write safety.** `SyncEngine.plan` turns whole lists and maps into the smallest set of changes. Check that a new kind of save survives two phones, with one of them offline (`tests/sync.test.js`).
 - **Runtime dependency.** `tesseract.js` is lazily fetched from `cdn.jsdelivr.net` for non-iOS receipt scanning. Note the availability, privacy, and offline implications; do not remove it without approval.
 - **Dialogs.** ~27 `alert()` and 3 `confirm()` calls remain. Relevant to UX and to any future native packaging; report, don’t rewrite.
 
 -----
 
-## 6. Testing, given there is no test infrastructure
+## 6. Testing
 
-No npm, no build step, no test runner, and adding any of them to the repo requires approval. Do not propose Playwright, Jest, or Vitest as a first move.
+`node tests/run.js` runs every suite. No npm, no dependencies, no config, exit code non-zero on failure. `tests/engine.js` reads the engines out of `index.html` itself, so the tests cannot drift from the app. Run it before and after any change, and add a test with every fix.
 
-The approved way to test, which you may do freely:
+Adding npm, a build step or a test framework still requires approval. Do not propose Playwright, Jest, or Vitest as a first move. Screens are not covered by the suites; a function that decides a figure belongs in an engine, where it is.
+
+For anything beyond the suites:
 
 1. Work in a scratch directory outside the repo.
-1. `Util`, `BudgetEngine`, and `DebtEngine` are pure and import nothing. Copy them verbatim into a scratch file (`BudgetEngine` depends on `Util` — take both) and drive them from Node. This is the highest-value testing available and it costs nothing.
+1. For a change to the walk, rebuild the rules independently in a scratch file and compare both on thousands of random households. That has found faults the written cases did not.
 1. Build state fixtures matching the Firestore shape above exactly, including `balanceChecks`, `createdAt` on ledger rows, and `categoryFunding`.
 1. Property tests worth having: `walkBreakdown` reconciles to its headline for random states; `horizonEvents` is deterministic under shuffled input arrays; `project()` always terminates and `debtFreeDate` is null exactly when `stuck` is non-empty; `categoryReserve` is never negative; `fundingPlan` never proposes a negative add; `landingsForMonth` never assigns one entry to two slots; `billOccurrences` keys are unique within a month.
 1. For UI behavior, copy `index.html` to a scratch filename and load that. **The preview pane goes stale** — check `performance.now()`; if it reads minutes old, the page never reloaded and what you are looking at is a lie.
 
 Report what you could not verify, plainly. “I could not test this without a real device” is a valid and valued answer.
-
-Permanent test infrastructure is a **proposal**, not an action, and must address where the files live, whether Pages deploys them, and how they stay in sync with a single-file app that has no module exports.
 
 -----
 
@@ -314,8 +364,8 @@ Then STOP. Do not implement. Do not assume approval. Do not proceed to the next 
 1. The swipe carousel’s scrollable-ancestor walk must stop before `body` / `html` / `#root` — `body` legitimately has `scrollWidth > clientWidth`, and walking that far kills every gesture.
 1. `requestAnimationFrame` stops in hidden tabs. Any new rAF animation needs the existing `visibilitychange` treatment or it freezes mid-flight.
 1. Never use a stale rAF id as an “is running” flag; clear the handle at the top of the callback.
-1. Array appends **must** use `arrayUnion` (`DataService.appendTxns`). Rebuilding and sending the whole array silently loses a transaction when two phones write at once. Edits and deletes still require read-modify-write.
-1. Month-keyed maps are read-modify-write: clone the whole map, mutate the month key, send the whole map.
+1. Every save goes through `DataService.update`, which sends only the difference (4.11). Never call `set` or `update` on the document directly.
+1. Build patches from the `s` the screen was drawn with: clone the list or map, change it, pass the whole thing. The comparison is what makes that safe.
 1. **Firestore silently rejects field names matching `/^__.*__$/`.** This is why the tithe key is `"tithe"`. Any new synthetic key must avoid that shape.
 1. Firestore rules do not cascade into subcollections. Any move to subcollections needs new rules published first or the app breaks completely.
 1. Rules currently deny `list` and `delete`. That denial of `list` is what prevents household enumeration. Do not weaken it.

@@ -18,6 +18,10 @@ const suites = [
   "./month-scope.test",
   "./pending.test",
   "./import-parse.test",
+  "./exact-money.test",
+  "./real-dates.test",
+  "./month-end.test",
+  "./ledger.test", "./sync.test", "./refunds-rare.test",
   "./anon-export.test"
 ];
 

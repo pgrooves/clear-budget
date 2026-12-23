@@ -30,7 +30,8 @@ const code = [
   block(src, "const BudgetEngine = (() => {"),
   block(src, "const DebtEngine = (() => {"),
   block(src, "const ImportEngine = (() => {"),
-  "return { Util, BudgetEngine, DebtEngine, ImportEngine };"
+  block(src, "const SyncEngine = (() => {"),
+  "return { Util, BudgetEngine, DebtEngine, ImportEngine, SyncEngine };"
 ].join("\n");
 
 // `Date` resolves at call time, not here, so tests can move the clock after

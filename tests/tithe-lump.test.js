@@ -36,11 +36,12 @@ module.exports = function run() {
   setToday("2026-08-20");
 
   const shares = B.titheLandings(household(), "2026-08");
-  const owed = B.tithe(household());
+  const owed = B.titheDue(household());
 
   t.section("the shares still add up to the row above them");
   t.is("two pay days this month", shares.length, 2);
   t.eq("and their shares sum to the TITHE row", shares.reduce((a, l) => a + l.share, 0), owed, 0.005);
+  t.eq("which is 10% of the two checks", owed, 300, 0.005);
 
   // Every pay day ticked: the tithe has been given in full.
   const byShares = household();
