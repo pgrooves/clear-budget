@@ -951,7 +951,7 @@
 
 // Build version. Surfaced in Settings > HOUSEHOLD so a stale cache is diagnosable.
 // Bump every round.
-const APP_VERSION = "V62";
+const APP_VERSION = "V63";
 
 /* ============================================================
    FIREBASE INIT
@@ -1048,8 +1048,10 @@ const Util = (() => {
     const names = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
     return `${names[d.getMonth()]} ${d.getDate()}`;
   }
-  function todayISO() {
-    const d = new Date();
+  function todayISO() { return isoOfMs(Date.now()); }
+  // The day a moment fell on where the phone is.
+  function isoOfMs(ms) {
+    const d = new Date(ms);
     const y = d.getFullYear();
     const m = String(d.getMonth()+1).padStart(2,"0");
     const day = String(d.getDate()).padStart(2,"0");
@@ -1108,7 +1110,7 @@ const Util = (() => {
   }
   // A figure in full: whole dollars when it is whole dollars, cents when not.
   function fmtExact(n) { return fmtMoney(n, centsNeeded([n])); }
-  return { esc, fmtMoney, fmtExact, centsNeeded, fmtMonthShort, fmtMonthLong, fmtDateShort, todayISO, currentMonthYM, nextMonthYM, prevMonthYM, daysSince, parseMoney, uuid, fmtCode };
+  return { esc, fmtMoney, fmtExact, centsNeeded, fmtMonthShort, fmtMonthLong, fmtDateShort, todayISO, isoOfMs, currentMonthYM, nextMonthYM, prevMonthYM, daysSince, parseMoney, uuid, fmtCode };
 })();
 
 /* ============================================================
@@ -1382,7 +1384,9 @@ const BudgetEngine = (() => {
   function incomeLandingKey(inc, index) {
     return index === 0 ? inc.id : inc.id + ":" + index;
   }
-  function landingsForMonth(s, inc, ym) {
+  // `everyDate` keeps the ones from before the source started, as it does for
+  // bills: a deposit can turn out to be one of them.
+  function landingsForMonth(s, inc, ym, everyDate) {
     if (!inc) return [];
     const month = ym || (s && s.currentMonth);
     const last = daysInMonthOf(month);
@@ -1430,7 +1434,7 @@ const BudgetEngine = (() => {
     // Moving a pay day past its neighbour would otherwise print the month out
     // of order. Callers that need a particular landing look it up by index or
     // by key, never by position — see landingForKey and toggleIncomeCleared.
-    return slots.filter(l => l.entry || !l.early).sort((a, b) => a.day - b.day || a.index - b.index);
+    return slots.filter(l => everyDate || l.entry || !l.early).sort((a, b) => a.day - b.day || a.index - b.index);
   }
   // Resolve a landing key back to its source and landing. Accepts a bare
   // income id too, which is landing zero.
@@ -1661,7 +1665,9 @@ const BudgetEngine = (() => {
   function billOccurrenceKey(bill, index) {
     return index === 0 ? bill.id : bill.id + ":" + index;
   }
-  function billOccurrences(s, bill, ym) {
+  // `everyDate` keeps the ones from before the item started. They are not owed,
+  // but a payment can turn out to belong to one.
+  function billOccurrences(s, bill, ym, everyDate) {
     if (!bill) return [];
     const month = ym || s.currentMonth;
     const freq = billFrequency(bill);
@@ -1690,7 +1696,7 @@ const BudgetEngine = (() => {
         paid: !!(rec && rec.paid)
       };
     })
-      .filter(o => o.rec || !beforeStart(bill, isoOf(month, o.usualDay)))
+      .filter(o => everyDate || o.rec || !beforeStart(bill, isoOf(month, o.usualDay)))
       // Moving one occurrence past another would otherwise print the month out
       // of order. Keys are already fixed above, so sorting only affects display.
       .sort((a, b) => a.day - b.day || a.index - b.index);
@@ -1749,16 +1755,55 @@ const BudgetEngine = (() => {
     return (log || []).some(e => e && inc && e.incomeId === inc.id &&
       (half ? daysApart(e.date, dateISO) <= half : e.month === month));
   }
-  /* Which pay day a deposit belongs to, for a source on real dates: the nearest
-     one still open, within half a cycle. Undefined otherwise, which leaves it to
-     fill the earliest open slot the way it always has. */
-  function landingIndexFor(s, inc, dateISO, log) {
-    if (!inc || !countsInDays(incomeFrequency(inc)) || !isRealDate(inc.nextDate)) return undefined;
-    const half = halfCycle(incomeFrequency(inc));
-    const open = landingsForMonth(log ? { ...s, incomeLog: log } : s, inc, String(dateISO || "").slice(0, 7))
-      .filter(l => !l.entry && daysApart(l.date, dateISO) <= half)
-      .sort((a, b) => daysApart(a.date, dateISO) - daysApart(b.date, dateISO));
-    return open.length ? open[0].index : undefined;
+  /* Which pay day a deposit belongs to: the nearest one, within half a cycle for
+     weekly and fortnightly pay and within five days otherwise. The nearest can
+     be in the next month or the last one. A paycheck for the 1st that lands on
+     Friday the 31st is still the 1st's, and leaving the 1st's pay day open
+     counted the same paycheck a second time as money still to come.
+
+     { month, index, taken } or null when no pay day is close enough to say, or
+     when the source has no dates that can be relied on. */
+  const NEAR_DAYS = 5;
+  function nearestLanding(s, inc, dateISO, log) {
+    if (!inc || !isRealDate(dateISO)) return null;
+    const freq = incomeFrequency(inc);
+    if (freq.perMonth < 1 || !(num(inc.dueDateOfMonth) > 0)) return null;
+    if (countsInDays(freq) && !isRealDate(inc.nextDate)) return null;
+    const near = countsInDays(freq) ? halfCycle(freq) : NEAR_DAYS;
+    const view = log ? { ...s, incomeLog: log } : s;
+    const month = dateISO.slice(0, 7);
+    const hits = [];
+    [Util.prevMonthYM(month), month, Util.nextMonthYM(month)].forEach(m => {
+      landingsForMonth(view, inc, m, true).forEach(l => {
+        const gap = daysApart(l.date, dateISO);
+        if (gap <= near) hits.push({ month: m, index: l.index, taken: !!l.entry, gap });
+      });
+    });
+    hits.sort((a, b) => a.gap - b.gap || (a.taken ? 1 : 0) - (b.taken ? 1 : 0));
+    return hits[0] || null;
+  }
+  /* What a deposit from this source should be logged as, or null when that
+     paycheck is already in the log. `month` is the month whose pay day it is,
+     which is not always the month it arrived in. */
+  function paycheckSlot(s, inc, dateISO, log) {
+    const entries = log || s.incomeLog || [];
+    const hit = nearestLanding(s, inc, dateISO, entries);
+    const month = String(dateISO || "").slice(0, 7);
+    if (hit) {
+      // Something this close to the same pay day is that paycheck, whichever
+      // slot it was put in.
+      const twin = entries.some(e => e && e.incomeId === inc.id &&
+        daysApart(e.date, dateISO) <= (halfCycle(incomeFrequency(inc)) || 3));
+      return hit.taken || twin ? null : { month: hit.month, landingIndex: hit.index };
+    }
+    if (incomeFrequency(inc).id === "semimonthly") {
+      const mine = entries.filter(e => e && e.incomeId === inc.id && e.month === month);
+      return mine.length >= 2 || mine.some(e => daysApart(e.date, dateISO) <= 7) ? null : { month };
+    }
+    if (paycheckLogged(inc, dateISO, entries)) return null;
+    // On real dates, one that is near none of them must not fill a pay day that
+    // is still to come.
+    return countsInDays(incomeFrequency(inc)) && isRealDate(inc.nextDate) ? { month, landingIndex: -1 } : { month };
   }
   /* The billsPaid slot a payment belongs to, as { month, key }, or null when it
      is already accounted for. The nearest unpaid date wins, and that includes a
@@ -1769,7 +1814,7 @@ const BudgetEngine = (() => {
      turning up again. An import leaves it alone; `relink` (a transaction being
      filed under the bill by hand) returns it, so the tick can point at the
      transaction and the money stops being counted twice. */
-  function billSlotForPayment(s, billId, dateISO, txnId, relink) {
+  function billSlotForPayment(s, billId, dateISO, txnId, relink, amount) {
     const month = String(dateISO || "").slice(0, 7);
     const all = s.billsPaid || {};
     const mine = k => k === billId || k.indexOf(billId + ":") === 0;
@@ -1779,11 +1824,14 @@ const BudgetEngine = (() => {
         if (rec && rec.paid && txnId && rec.txnId === txnId && (!relink || mine(k))) return relink ? { month: m, key: k } : null;
       }
     }
+    if (billId === "tithe") return titheSlotForPayment(s, dateISO, relink, amount);
     const bill = (s.bills || []).find(b => b && b.id === billId);
-    // Tithe is not a stored bill; it has the one slot.
-    const slots = bill
-      ? billOccurrences(s, bill, month).map(o => ({ month, key: o.key, date: o.date, rec: o.rec }))
-      : [{ month, key: billId, date: dateISO, rec: (all[month] || {})[billId] || null }];
+    if (!bill) return null;
+    const counted = countsInDays(billFrequency(bill));
+    const near = (counted && halfCycle(billFrequency(bill))) || NEAR_DAYS;
+    const gap = x => daysApart(x.date, dateISO);
+    const slotsIn = m => billOccurrences(s, bill, m, true).map(o => ({ month: m, key: o.key, date: o.date, rec: o.rec }));
+    const slots = slotsIn(month);
     const single = slots.length < 2;
     let carried = 0;
     Object.keys(s.carryOver || {}).forEach(m => {
@@ -1794,14 +1842,54 @@ const BudgetEngine = (() => {
         slots.push({ month: m, key: k, date: owed[k].date, rec: (all[m] || {})[k] || null });
       });
     });
-    const near = (bill && halfCycle(billFrequency(bill))) || 5;
-    const gap = x => daysApart(x.date, dateISO);
+    // Rent for the 1st paid on the 30th is next month's rent. Without this it
+    // matched nothing, and the 1st asked for it again.
+    // The other way round too: the 30th's bill clearing on the 2nd.
+    [Util.nextMonthYM(month), Util.prevMonthYM(month)].forEach(m => slotsIn(m)
+      .filter(x => gap(x) <= near && !slots.some(y => y.month === x.month && y.key === x.key))
+      .forEach(x => slots.push(x)));
     const paid = x => !!(x.rec && x.rec.paid);
     const byHand = slots.filter(x => paid(x) && !x.rec.txnId &&
-      ((single && !carried) || daysApart(x.rec.paidDate, dateISO) <= near));
+      ((single && !carried && x.month === month) || daysApart(x.rec.paidDate, dateISO) <= near));
     if (byHand.length) return relink ? byHand.sort((a, b) => gap(a) - gap(b))[0] : null;
-    const open = slots.filter(x => !paid(x)).sort((a, b) => gap(a) - gap(b));
+    // A weekly bill's later dates are not up for grabs: a payment on the 5th is
+    // not the one due on the 21st.
+    const open = slots.filter(x => !paid(x) && (!counted || x.date <= dateISO || gap(x) <= near))
+      .sort((a, b) => gap(a) - gap(b));
     return open.length ? { month: open[0].month, key: open[0].key } : null;
+  }
+  /* The same for tithe, which is not a stored bill. With two or more pay days
+     each payment answers for one of them; there used to be one slot for the
+     month, so a second tithe payment had nowhere to go and stayed owed. One big
+     enough for the whole month is the lump. Anything past that is added on top
+     under a late key, which is the only kind that adds to a lump. */
+  function titheSlotForPayment(s, dateISO, relink, amount) {
+    const month = String(dateISO || "").slice(0, 7);
+    const paid = (s.billsPaid || {})[month] || {};
+    const paying = num(amount);
+    const extra = m => {
+      const there = (s.billsPaid || {})[m] || {};
+      let key = "tithe:late";
+      for (let n = 1; there[key]; n++) key = "tithe:late:" + n;
+      return { month: m, key };
+    };
+    const byHand = Object.keys(paid).filter(k => isTitheKey(k) && paid[k] && paid[k].paid && !paid[k].txnId && !paid[k].waived &&
+      (k === "tithe" || daysApart(paid[k].paidDate, dateISO) <= NEAR_DAYS));
+    if (byHand.length) {
+      if (!relink) return null;
+      return { month, key: byHand.sort((a, b) => daysApart(paid[a].paidDate, dateISO) - daysApart(paid[b].paidDate, dateISO))[0] };
+    }
+    const owed = carriedItems(s).find(c => c.kind === "tithe");
+    if (owed && paying > 0 && paying <= owed.amount + 0.004) return extra(owed.month);
+    if (paid.tithe && paid.tithe.paid) return extra(month);
+    const rows = titheLandings(s, month).filter(l => l.share > 0);
+    const given = tithePaidIn(s, month), due = titheDue(s, month);
+    if (rows.length < 2 || (given <= 0 && paying > 0 && paying >= due - 0.004)) {
+      return given > 0 ? extra(month) : { month, key: "tithe" };
+    }
+    const open = rows.filter(l => !titheLandingRecord(s, l, paid).rec)
+      .sort((a, b) => daysApart(a.date, dateISO) - daysApart(b.date, dateISO));
+    return open.length ? { month, key: open[0].key } : extra(month);
   }
   /* Changing how an item is dated renumbers its dates, and everything already
      recorded this month is stored by number. Left alone, a tick made on the 1st
@@ -1943,6 +2031,8 @@ const BudgetEngine = (() => {
     const now = today || Util.todayISO();
     const soon = isoAddDays(now, 7);
     const out = { bills: [], paidTotal: 0, remaining: 0, cleared: 0, overdue: [], dueSoon: [] };
+    // Seven days from the 28th runs into next month.
+    const after = Util.nextMonthYM(s.currentMonth);
     (s.bills || []).forEach(b => {
       const occs = billOccurrences(s, b);
       const left = occs.filter(o => !o.paid);
@@ -1961,9 +2051,12 @@ const BudgetEngine = (() => {
         if (o.date < now) out.overdue.push(o);
         else if (o.date <= soon) out.dueSoon.push(o);
       });
+      if (soon.slice(0, 7) >= after) billOccurrences(s, b, after).forEach(o => {
+        if (!o.paid && o.date >= now && o.date <= soon) out.dueSoon.push(o);
+      });
     });
     // Last month's are overdue whatever day it is.
-    out.overdue = carriedItems(s).filter(c => c.kind === "bill").concat(out.overdue);
+    out.overdue = carriedItems(s).filter(c => c.kind !== "tithe").concat(out.overdue);
     return out;
   }
   // Sum of stored bills only. Tithe is a display-only locked line and is
@@ -1976,14 +2069,23 @@ const BudgetEngine = (() => {
   // money every month forever, took it off the budget surplus, and put a dated
   // outflow in the walk for a card that had already been paid off.
   function totalDebtMins(s) {
-    return (s.debts || []).reduce((a, d) => a + (num(d.balance) > 0 ? debtMinThisMonth(s, d) : 0), 0);
+    const credit = creditState(s);
+    return (s.debts || []).reduce((a, d) => a + (num(d.balance) > 0 ? debtMinThisMonth(s, d, credit) : 0), 0);
   }
   // What this month's minimum really comes to: the recorded figure, or whatever
   // was left on the debt if that is less. A $200 minimum on a debt with $40 to
   // go asks for $40. Payments already made this month have come off the balance,
-  // so they are added back to see what the month started with.
-  function debtMinThisMonth(s, d) {
-    return Math.min(num(d.minimumPayment), Math.max(0, num(d.balance)) + debtTakenOff(s, d.id, s.currentMonth));
+  // so they are added back to see what the month started with. This month's card
+  // purchases are not part of it: they are held back in full on their own, and
+  // no statement has asked for them yet.
+  function debtMinThisMonth(s, d, credit) {
+    const c = credit || creditState(s);
+    return Math.min(num(d.minimumPayment), carriedDebt(d, c) +
+      Math.max(0, debtTakenOff(s, d.id, s.currentMonth) - num(c.clearedNow[d.id])));
+  }
+  // The balance less any logged purchases in it that are still to be paid for.
+  function carriedDebt(d, credit) {
+    return Math.max(0, cents(num(d.balance) - num(credit.inBalance[d.id])));
   }
   function debtPaymentsIn(s, debtId, ym) {
     return (s.transactions || []).filter(t =>
@@ -2003,11 +2105,100 @@ const BudgetEngine = (() => {
     return debtPaymentsIn(s, debtId, ym)
       .reduce((a, t) => a + num(t.debtApplied != null ? t.debtApplied : t.amount), 0);
   }
-  // What a debt still asks for this month: its minimum less whatever has
-  // already gone out against it, never below zero and never more than is left.
-  function debtMinStillDue(s, d, ym) {
+  /* What every month has asked for on one debt and what is left of it, oldest
+     first, as [{ month, date, need, left }], from the oldest closed month on
+     record through `upto`.
+
+     A missed minimum does not go away on the 1st, so months are paid off in
+     order, the way a lender does it. A PAID? tick says which month it is for
+     and goes there first. A payment made in the last few days before a due date
+     that falls in the next month, and not needed by its own month, counts
+     toward that one: paying on the 30th for the 2nd is not paying twice. */
+  function debtMinSchedule(s, d, upto, credit) {
+    const c = credit || creditState(s);
+    const closed = s.carryOver || {};
+    const key = "min:" + d.id;
+    const first = Object.keys(closed).filter(m => VALID_YM.test(m) && m < s.currentMonth &&
+      ((closed[m] || {}).mins || {})[d.id]).sort()[0] || s.currentMonth;
+    const paid = new Map();
+    (s.transactions || []).forEach(t => {
+      if (!t || t.categoryType !== "debt" || t.categoryId !== d.id) return;
+      if (!paid.has(t.month)) paid.set(t.month, []);
+      paid.get(t.month).push(t);
+    });
+    const list = [];
+    let early = 0;
+    for (let m = first, n = 0; m <= upto && n < 600; m = Util.nextMonthYM(m), n++) {
+      const old = ((closed[m] || {}).mins || {})[d.id];
+      const waived = ((s.billsPaid || {})[m] || {})[key];
+      const need = m < s.currentMonth ? (old && !waived ? num(old.amount) : 0)
+        : m === s.currentMonth ? debtMinThisMonth(s, d, c)
+        : Math.min(num(d.minimumPayment), Math.max(0, num(d.balance)));
+      const row = { month: m, date: isoOf(m, d.dueDateOfMonth), need, left: cents(need), older: 0, early };
+      list.push(row);
+      const settle = (to, amount) => {
+        const cut = Math.min(to.left, amount);
+        to.left = cents(to.left - cut);
+        return cents(amount - cut);
+      };
+      // older: paid this month but for one before it. early: the reverse.
+      row.early = cents(early - settle(row, early));
+      early = 0;
+      const next = isoOf(Util.nextMonthYM(m), d.dueDateOfMonth);
+      (paid.get(m) || []).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0)).forEach(t => {
+        let amount = num(t.amount);
+        const meant = t.tickPay && list.find(x => x.month === (t.minFor || m));
+        const put = x => {
+          const rest = settle(x, amount);
+          if (x !== row) row.older = cents(row.older + amount - rest);
+          amount = rest;
+        };
+        if (meant) put(meant);
+        list.forEach(x => { if (amount > 0) put(x); });
+        if (amount > 0 && String(t.date || "") < next && daysApart(t.date, next) <= NEAR_DAYS) early = cents(early + amount);
+      });
+    }
+    return list;
+  }
+  // Card spending that falls due on this debt in a month. Paying it is a payment
+  // on the card like any other, so it covers that month's minimum as well.
+  function creditDueOn(s, d, ym, credit) {
+    return credit.open.reduce((a, o) => {
+      if (o.debtId !== d.id) return a;
+      const due = Util.nextMonthYM(o.month);
+      return a + ((ym === s.currentMonth ? due <= ym : due === ym) ? o.amount : 0);
+    }, 0);
+  }
+  // What a debt still asks for in a month: its minimum less whatever has already
+  // gone toward it, never below zero and never more than is left.
+  function debtMinStillDue(s, d, ym, credit) {
     if (num(d.balance) <= 0) return 0;
-    return Math.min(num(d.balance), Math.max(0, num(d.minimumPayment) - debtPaidIn(s, d.id, ym)));
+    const month = ym || s.currentMonth;
+    const c = credit || creditState(s);
+    const row = debtMinSchedule(s, d, month, c).find(x => x.month === month);
+    return row ? Math.min(carriedDebt(d, c), Math.max(0, cents(row.left - creditDueOn(s, d, month, c)))) : 0;
+  }
+  // What has gone toward this month's minimum: this month's payments, less any
+  // of it that was catching up on an earlier month, plus one made just before.
+  function debtPaidToward(s, d, credit) {
+    const row = debtMinSchedule(s, d, s.currentMonth, credit).pop();
+    return Math.max(0, cents(debtPaidIn(s, d.id, s.currentMonth) - row.older + row.early));
+  }
+  // Minimums that closed months left unpaid, as { debt, month, date, amount }.
+  function missedMinimums(s, credit) {
+    const c = credit || creditState(s);
+    const out = [];
+    (s.debts || []).forEach(d => {
+      let room = num(d.balance) > 0 ? carriedDebt(d, c) : 0;
+      if (room <= 0) return;
+      debtMinSchedule(s, d, s.currentMonth, c).forEach(x => {
+        const amount = Math.min(x.left, room);
+        if (x.month >= s.currentMonth || amount <= 0) return;
+        room = cents(room - amount);
+        out.push({ debt: d, month: x.month, date: x.date, amount });
+      });
+    });
+    return out;
   }
   /* ---------- WHAT IS STILL OWED ON CARDS ----------
      Card spending leaves checking when the card is paid, not when the month
@@ -2034,33 +2225,106 @@ const BudgetEngine = (() => {
     return (card && card.debtId && (s.debts || []).find(d => d && d.id === card.debtId)) ||
       (s.debts || []).find(d => d && d.cardId === cardId) || null;
   }
+  // The debt a purchase went onto, which it stays on if the card is deleted.
+  function chargeDebt(s, t) {
+    return (t.debtAdded != null && (s.debts || []).find(d => d && d.id === t.chargedDebtId)) || cardDebt(s, t.cardId);
+  }
   // Records of card spending paid off by hand carry this key, one per payment.
   function creditKey(cardId) { return "credit:" + (cardId || "none"); }
   function isCreditKey(k) { return String(k).indexOf("credit:") === 0; }
-  // Unpaid spending as { cardId, month, amount }, oldest first.
-  function openCredit(s) {
-    const from = creditTrackedFrom(s), to = s.currentMonth;
-    const inRange = m => m >= from && m <= to;
-    const accounts = new Map();
-    const account = cardId => {
-      const debt = cardDebt(s, cardId);
-      const id = debt ? "debt:" + debt.id : "card:" + (cardId || "");
-      if (!accounts.has(id)) accounts.set(id, { debtId: debt ? debt.id : null, moves: [], byHand: 0 });
-      return accounts.get(id);
-    };
+  /* Is this purchase inside the balance recorded on its card's debt? Yes if it
+     was added when it was logged, or if the balance was typed in after it. */
+  function chargeInBalance(t, debt) {
+    if (!debt) return false;
+    if (t.debtAdded != null && t.chargedDebtId === debt.id) return true;
+    return isRealDate(debt.balanceSetOn) && !DebtEngine.sinceBalance(debt, t);
+  }
+  /* Everything about unpaid card spending from one pass:
+       open        what is still unpaid, oldest first, as { cardId, month,
+                   categoryId, amount, setAside, debtId }. setAside is the part
+                   whose money is already held in its category.
+       inBalance   by debt, how much of that is inside the debt's balance
+       clearedNow  by debt, purchases in the balance that this month's payments
+                   have paid for
+       setAside    all of the money held in categories for unpaid purchases */
+  function creditState(s) {
+    const out = { open: [], inBalance: {}, clearedNow: {}, setAside: 0 };
+    openCredit(s, out).forEach(o => out.open.push(o));
+    holdForCards(s, out);
+    out.open.forEach(o => {
+      if (o.included) out.inBalance[o.debtId] = cents(num(out.inBalance[o.debtId]) + o.amount);
+    });
+    return out;
+  }
+  /* Buying groceries on a card with grocery money set aside does not free that
+     money: it is what the card gets paid with. It used to be let go at the till
+     and asked for again when the card fell due, so in between Safe To Spend was
+     too high by the whole purchase.
+
+     Debit spending uses the money first, because that has already gone. What is
+     left covers card purchases, and paying the card uses it up. */
+  function holdForCards(s, state) {
+    const groups = new Map();
+    const known = new Set((s.spendingCategories || []).map(c => c && c.id));
+    state.open.forEach(o => {
+      if (!known.has(o.categoryId)) return;
+      const k = o.month + "|" + o.categoryId;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(o);
+    });
+    if (!groups.size) return;
+    const spent = new Map();
     (s.transactions || []).forEach(t => {
-      if (!t || t.paymentType !== "credit" || !inRange(t.month)) return;
-      account(t.cardId || "").moves.push({
-        date: String(t.date || t.month + "-01"), order: 0, amount: num(t.amount), cardId: t.cardId || "", month: t.month
+      const k = t && t.month + "|" + t.categoryId;
+      if (!groups.has(k)) return;
+      const cur = spent.get(k) || { debit: 0, credit: 0 };
+      if (t.paymentType === "credit") cur.credit += num(t.amount); else cur.debit += num(t.amount);
+      spent.set(k, cur);
+    });
+    groups.forEach((list, k) => {
+      const { month, categoryId } = list[0];
+      const funded = num(((s.categoryFunding || {})[month] || {})[categoryId]);
+      if (funded <= 0) return;
+      const { debit, credit } = spent.get(k);
+      const unpaid = list.reduce((a, o) => a + o.amount, 0);
+      let held = cents(Math.min(credit, Math.max(0, funded - debit)) - (credit - unpaid));
+      list.forEach(o => {
+        o.setAside = Math.max(0, Math.min(o.amount, held));
+        held = cents(held - o.setAside);
+        state.setAside = cents(state.setAside + o.setAside);
       });
     });
+  }
+  // Unpaid spending, oldest first. See creditState.
+  function openCredit(s, state) {
+    const from = creditTrackedFrom(s), to = s.currentMonth;
+    const inRange = m => m >= from && m <= to;
+    const accounts = new Map(), linked = new Map();
+    const account = (cardId, on) => {
+      const debt = on || cardDebt(s, cardId);
+      const id = debt ? "debt:" + debt.id : "card:" + (cardId || "");
+      if (!accounts.has(id)) accounts.set(id, { debtId: debt ? debt.id : null, moves: [] });
+      return accounts.get(id);
+    };
+    (s.transactions || []).forEach((t, at) => {
+      if (!t || t.paymentType !== "credit" || !inRange(t.month)) return;
+      // Looked up once per card; there can be thousands of purchases.
+      const known = t.debtAdded == null;
+      if (known && !linked.has(t.cardId)) linked.set(t.cardId, cardDebt(s, t.cardId));
+      const debt = known ? linked.get(t.cardId) : chargeDebt(s, t);
+      account(t.cardId || "", debt).moves.push({
+        date: String(t.date || t.month + "-01"), order: 0, at, amount: num(t.amount), cardId: t.cardId || "", month: t.month,
+        categoryId: t.categoryId || "", included: chargeInBalance(t, debt)
+      });
+    });
+    const payments = (s.transactions || []).filter(t => t && t.categoryType === "debt" && inRange(t.month));
     accounts.forEach(acc => {
       if (!acc.debtId) return;
-      (s.transactions || []).forEach(t => {
-        if (!t || t.categoryType !== "debt" || t.categoryId !== acc.debtId || !inRange(t.month)) return;
+      payments.forEach(t => {
+        if (t.categoryId !== acc.debtId) return;
         // After the day's purchases, so a card bought on and paid off on the
         // same day reads as paid.
-        acc.moves.push({ date: String(t.date || t.month + "-01"), order: 1, amount: num(t.amount), pays: true });
+        acc.moves.push({ date: String(t.date || t.month + "-01"), order: 1, amount: num(t.amount), pays: true, offDebt: t.month === to });
       });
     });
     Object.keys(s.billsPaid || {}).filter(inRange).forEach(m => {
@@ -2069,15 +2333,23 @@ const BudgetEngine = (() => {
         const rec = forMonth[k];
         if (!rec || !rec.paid) return;
         const cardId = k.split(":")[1];
-        account(cardId === "none" ? "" : cardId).byHand += num(rec.amount);
+        // It settles whatever was owed when it was ticked, and nothing bought
+        // after that.
+        const made = Number(rec.createdAt) > 0 ? Util.isoOfMs(Number(rec.createdAt)) : "";
+        const paidOn = String(rec.paidDate || m + "-01");
+        account(cardId === "none" ? "" : cardId).moves.push({
+          date: made > paidOn ? made : paidOn, order: 1, amount: num(rec.amount), pays: true
+        });
       });
     });
     const out = [];
     accounts.forEach(acc => {
       const open = [];
-      const settle = amount => {
+      // `now`: a payment on the debt itself, made this month.
+      const settle = (amount, now) => {
         while (amount > 0.004 && open.length) {
           const cut = Math.min(amount, open[0].amount);
+          if (now && state && open[0].included) state.clearedNow[acc.debtId] = cents(num(state.clearedNow[acc.debtId]) + cut);
           open[0].amount = cents(open[0].amount - cut);
           amount = cents(amount - cut);
           if (open[0].amount <= 0) open.shift();
@@ -2085,13 +2357,18 @@ const BudgetEngine = (() => {
       };
       acc.moves.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.order - b.order));
       acc.moves.forEach(mv => {
-        if (mv.pays) settle(mv.amount);
-        else if (mv.amount > 0) open.push({ cardId: mv.cardId, month: mv.month, amount: cents(mv.amount) });
+        if (mv.pays) settle(mv.amount, mv.offDebt);
+        else if (mv.amount > 0) open.push({
+          cardId: mv.cardId, month: mv.month, categoryId: mv.categoryId, amount: cents(mv.amount),
+          setAside: 0, debtId: acc.debtId, included: mv.included, date: mv.date, at: mv.at
+        });
         else settle(-mv.amount);
       });
-      settle(acc.byHand);
       open.forEach(o => out.push(o));
     });
+    // Across every card, so money set aside covers the oldest purchase first
+    // whichever card it was made on.
+    out.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.at - b.at));
     return out;
   }
   function totalUnpaidCredit(s) {
@@ -2103,7 +2380,7 @@ const BudgetEngine = (() => {
     openCredit(s).forEach(o => {
       const cur = byCard.get(o.cardId) || {
         cardId: o.cardId, label: creditCardLabel(s, o.cardId), amount: 0,
-        debt: cardDebt(s, o.cardId), oldest: o.month
+        debt: (s.debts || []).find(d => d && d.id === o.debtId) || null, oldest: o.month
       };
       cur.amount = cents(cur.amount + o.amount);
       if (o.month < cur.oldest) cur.oldest = o.month;
@@ -2126,9 +2403,12 @@ const BudgetEngine = (() => {
      actually received, less what was given, so a paycheck logged late still
      counts and one that never came owes nothing.
 
+     Debt minimums are written down too, paid or not, as what the month asked
+     for. Payments settle them oldest first (see debtMinSchedule), so one logged
+     late still counts for the month it was in.
+
      Savings are not carried. A transfer that did not happen is money still in
-     the account, not a debt. Nor are debt minimums: a missed one is still in
-     the balance, and the next month asks again. */
+     the account, not a debt. */
   function monthEndCarry(s, ym) {
     const bills = {};
     (s.bills || []).forEach(b => {
@@ -2138,13 +2418,22 @@ const BudgetEngine = (() => {
         bills[o.key] = { billId: b.id, label: String(b.label || "BILL"), amount: cents(o.amount), date: o.date };
       });
     });
-    return { bills, tithePercent: titheEnabled(s) ? tithePercent(s) : 0 };
+    const then = { ...s, currentMonth: ym };
+    const credit = creditState(then);
+    const mins = {};
+    (s.debts || []).forEach(d => {
+      const amount = d && num(d.balance) > 0 || debtPaidIn(s, d && d.id, ym) > 0
+        ? cents(Math.max(0, debtMinThisMonth(then, d, credit) - creditDueOn(then, d, ym, credit))) : 0;
+      if (amount > 0) mins[d.id] = { label: String(d.label || "DEBT"), amount };
+    });
+    return { bills, mins, tithePercent: titheEnabled(s) ? tithePercent(s) : 0 };
   }
   // Still owed from closed months, oldest first. `id` is what a tick on one of
   // these carries: the month it belongs to, then its key in that month.
-  function carriedItems(s) {
+  function carriedItems(s, credit) {
     const out = [];
     const all = s.carryOver || {};
+    const missed = Object.keys(all).some(m => (all[m] || {}).mins) ? missedMinimums(s, credit) : [];
     Object.keys(all).filter(m => VALID_YM.test(m) && m < s.currentMonth).sort().forEach(m => {
       const paid = (s.billsPaid || {})[m] || {};
       const bills = (all[m] || {}).bills || {};
@@ -2155,6 +2444,13 @@ const BudgetEngine = (() => {
         // the current month.
         if (!b || (paid[key] && paid[key].paid) || !(s.bills || []).some(x => x && x.id === b.billId)) return;
         live.push({ id: m + "|" + key, month: m, key, kind: "bill", billId: b.billId, label: b.label, amount: num(b.amount), date: b.date });
+      });
+      missed.filter(x => x.month === m).forEach(x => {
+        const key = "min:" + x.debt.id;
+        live.push({
+          id: m + "|" + key, month: m, key, kind: "debt", billId: x.debt.id,
+          label: String(x.debt.label || "DEBT") + " MINIMUM", amount: x.amount, date: x.date
+        });
       });
       live.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0)).forEach(x => out.push(x));
       const rate = num((all[m] || {}).tithePercent);
@@ -2184,10 +2480,22 @@ const BudgetEngine = (() => {
         if (!rec || !rec.paid || rec.settledIn !== s.currentMonth) return;
         const was = (((s.carryOver || {})[m] || {}).bills || {})[key] || {};
         const tithe = isTitheKey(key);
+        const debt = key.indexOf("min:") === 0 ? ((((s.carryOver || {})[m] || {}).mins || {})[key.slice(4)] || {}) : null;
         out.push({
-          id: m + "|" + key, month: m, key, kind: tithe ? "tithe" : "bill", billId: tithe ? "tithe" : was.billId,
-          label: tithe ? "TITHE" : (was.label || "BILL"), amount: num(rec.amount), date: was.date || isoOf(m, 31), rec
+          id: m + "|" + key, month: m, key, kind: tithe ? "tithe" : debt ? "debt" : "bill",
+          billId: tithe ? "tithe" : debt ? key.slice(4) : was.billId,
+          label: tithe ? "TITHE" : debt ? (debt.label || "DEBT") + " MINIMUM" : (was.label || "BILL"), amount: num(rec.amount), date: was.date || isoOf(m, 31), rec
         });
+      });
+    });
+    // A missed minimum is paid by a real payment on the debt, so that is what a
+    // tick on one of those wrote.
+    (s.transactions || []).filter(t => t && t.tickPay && t.settledIn === s.currentMonth).forEach(t => {
+      const d = (s.debts || []).find(x => x && x.id === t.categoryId) || {};
+      out.push({
+        id: "txn|" + t.id, month: t.minFor, key: "min:" + t.categoryId, kind: "debt", billId: t.categoryId,
+        label: String(d.label || "DEBT") + " MINIMUM", amount: num(t.amount), date: isoOf(t.minFor, d.dueDateOfMonth),
+        rec: { paid: true, paidDate: t.date, amount: num(t.amount), txnId: t.id }
       });
     });
     return out;
@@ -2230,8 +2538,12 @@ const BudgetEngine = (() => {
   // already cleared and is baked into the number the user typed. Rows with no
   // createdAt — everything logged before this existed — count as already
   // absorbed, which errs toward never subtracting the same money twice.
+  //
+  // A payment made the same day can be one the user has said was already out of
+  // that balance. It carries the balance's id, and that settles it.
   function isAfterAnchor(row, anchor) {
     if (!anchor || !row) return false;
+    if (row.inBalance && row.inBalance === anchor.id) return false;
     const d = String(row.date || "");
     if (!d) return false;
     if (d > anchor.date) return true;
@@ -2242,6 +2554,7 @@ const BudgetEngine = (() => {
   // Debit spending the balance has not seen yet. Credit is excluded on purpose:
   // a card purchase does not touch checking until the card is paid, and it is
   // already reserved separately as unpaid credit.
+  const PENDING_DAYS = 14;
   function debitSinceAnchor(s, anchor) {
     return (s.transactions || [])
       // Pending charges are counted whatever their date. The anchor test asks
@@ -2250,7 +2563,12 @@ const BudgetEngine = (() => {
       // from the moment the card is swiped but the balance still shows it.
       // Gating them on the anchor would let a swipe made before you last
       // confirmed your balance vanish from the figure entirely.
-      .filter(t => t && t.paymentType !== "credit" && (t.pending || isAfterAnchor(t, anchor)))
+      //
+      // Not for ever, though. Some never post: a fuel hold is released, an order
+      // is cancelled. A balance confirmed two weeks after the swipe knows either
+      // way, so from then on the date decides, as for any other row.
+      .filter(t => t && t.paymentType !== "credit" && (isAfterAnchor(t, anchor) ||
+        (t.pending && !(dayNumber(anchor.date) - dayNumber(t.date) >= PENDING_DAYS))))
       .reduce((a, t) => a + num(t.amount), 0);
   }
   function incomeSinceAnchor(s, anchor) {
@@ -2327,7 +2645,8 @@ const BudgetEngine = (() => {
   // all of it, so a one cent payment cleared a $200 obligation and handed the
   // difference back as spendable.
   function unpaidDebtMins(s) {
-    return (s.debts || []).reduce((a, d) => a + debtMinStillDue(s, d, s.currentMonth), 0);
+    const credit = creditState(s);
+    return (s.debts || []).reduce((a, d) => a + debtMinStillDue(s, d, s.currentMonth, credit), 0);
   }
   function unpaidObligations(s) {
     return unpaidBillsTotal(s) + unpaidTithe(s) + unpaidDebtMins(s) + carriedTotal(s);
@@ -2411,15 +2730,6 @@ const BudgetEngine = (() => {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }
 
-  /* Which card due day this month's credit spending will actually leave the
-     account on. A purchase does not touch checking when you swipe it — it
-     touches checking when the card gets paid, which for this month's spending
-     is next month's statement. Cards carry no due day of their own, so it
-     comes from the debt the card is linked to. */
-  function creditDueDay(s, cardId) {
-    const debt = cardDebt(s, cardId);
-    return debt ? num(debt.dueDateOfMonth) : 0;
-  }
   function creditCardLabel(s, cardId) {
     const c = cardId ? (s.creditCards || []).find(x => x && x.id === cardId) : null;
     return c && c.label ? String(c.label) : "UNPAID CREDIT";
@@ -2430,18 +2740,25 @@ const BudgetEngine = (() => {
   // With no known due day it falls to the 1st, the earliest a statement covering
   // that spending could realistically be due, so an unlinked card is still
   // treated conservatively.
-  function creditDueEvents(s) {
+  // One event per card and month. A purchase does not touch checking when you
+  // swipe it but when the card gets paid, which for this month's spending is
+  // next month's statement. Cards carry no due day of their own, so it comes
+  // from the debt the purchase went onto.
+  //
+  // Money already set aside for a purchase is off the balance the walk starts
+  // from, so only the rest of it is taken on the day.
+  function creditDueEvents(s, credit) {
     const groups = new Map();
-    openCredit(s).forEach(o => {
-      const key = o.month + "|" + o.cardId;
-      const cur = groups.get(key) || { cardId: o.cardId, month: o.month, amount: 0 };
-      cur.amount = cents(cur.amount + o.amount);
+    (credit || creditState(s)).open.forEach(o => {
+      const key = o.month + "|" + o.cardId + "|" + (o.debtId || "");
+      const cur = groups.get(key) || { cardId: o.cardId, debtId: o.debtId, month: o.month, amount: 0 };
+      cur.amount = cents(cur.amount + o.amount - o.setAside);
       groups.set(key, cur);
     });
     return Array.from(groups.values()).filter(g => g.amount > 0).map(g => ({
       amount: g.amount,
       label: creditCardLabel(s, g.cardId),
-      date: isoOf(Util.nextMonthYM(g.month), creditDueDay(s, g.cardId) || 1)
+      date: isoOf(Util.nextMonthYM(g.month), num(((s.debts || []).find(d => d && d.id === g.debtId) || {}).dueDateOfMonth) || 1)
     }));
   }
 
@@ -2480,8 +2797,9 @@ const BudgetEngine = (() => {
   // Every dated money movement from today to the end of the horizon, as
   // { date, day, seq, amount, label, kind }. Anything already overdue and
   // unpaid lands on today, because it is owed now whatever its due date said.
-  function horizonEvents(s, opts) {
+  function horizonEvents(s, opts, known) {
     const o = opts || {};
+    const credit = known || creditState(s);
     const startISO = walkStartISO(s);
     const endISO = isoAddDays(startISO, HORIZON_DAYS);
     // Within a day: money in, then the tithe taken from it, then money out.
@@ -2518,19 +2836,22 @@ const BudgetEngine = (() => {
       months.push(ym);
     }
 
-    // What each debt still has on it as the walk pays it down, so the last
-    // payment is only for what remains and a debt that finishes this month is
-    // not charged again next month.
     // Bills still owed from a closed month: overdue, so owed now.
-    carriedItems(s).forEach(c => {
-      if (c.kind === "bill") out(c.date, -c.amount, c.label + " " + Util.fmtMonthShort(c.month).slice(0, 3), "bill");
+    const missed = {};
+    carriedItems(s, credit).forEach(c => {
+      if (c.kind === "debt") missed[c.billId] = num(missed[c.billId]) + c.amount;
+      if (c.kind !== "tithe") out(c.date, -c.amount, c.label + " " + Util.fmtMonthShort(c.month).slice(0, 3), c.kind);
       // Tithe on money that has already come in and gone; it waits for the next
       // pay day like any other tithe with no pay day left to take it from.
       else pendingTithe += c.amount;
     });
 
+    // What each debt still has on it as the walk pays it down, so the last
+    // payment is only for what remains and a debt that finishes this month is
+    // not charged again next month. Card spending is not in it: that is paid in
+    // full by its own event.
     const debtLeft = {};
-    (s.debts || []).forEach(d => { debtLeft[d.id] = num(d.balance); });
+    (s.debts || []).forEach(d => { debtLeft[d.id] = cents(carriedDebt(d, credit) - num(missed[d.id])); });
 
     months.forEach(ym => {
       // One event per unpaid occurrence, at that occurrence's own date and its
@@ -2546,7 +2867,7 @@ const BudgetEngine = (() => {
       // Whatever a tick already paid is spent, not pending; what is left of the
       // minimum still falls due on its day. A cleared debt asks for nothing.
       (s.debts || []).forEach(d => {
-        const still = Math.min(debtMinStillDue(s, d, ym), debtLeft[d.id]);
+        const still = Math.min(debtMinStillDue(s, d, ym, credit), debtLeft[d.id]);
         if (still <= 0) return;
         debtLeft[d.id] -= still;
         out(isoOf(ym, d.dueDateOfMonth), -still, d.label, "debt");
@@ -2602,8 +2923,13 @@ const BudgetEngine = (() => {
           }
         } else {
           const rate = tithePercent(s) / 100;
+          // A paycheck for the 1st that has already come in owes its tithe like
+          // any other money received, and tithe already given comes off.
+          let given = tithePaidIn(s, ym);
+          const less = owed => { const cut = Math.min(owed, given); given = cents(given - cut); return cents(owed - cut); };
+          titheLandings(s, ym).forEach(l => { if (l.received) pendingTithe += less(l.share); });
           landed.forEach(l => {
-            const cut = cents(l.amount * rate);
+            const cut = less(cents(l.amount * rate));
             if (cut > 0) add(l.date, TITHE, -cut, "TITHE", "tithe");
           });
         }
@@ -2622,7 +2948,7 @@ const BudgetEngine = (() => {
     // due day falls beyond it. Landing it early is pessimistic, and quietly
     // losing a real claim off the end of the walk would not be.
     if (!o.excludeCredit) {
-      creditDueEvents(s).forEach(c => {
+      creditDueEvents(s, credit).forEach(c => {
         const d = c.date < startISO ? startISO : (c.date > endISO ? endISO : c.date);
         add(d, OUT, -c.amount, c.label, "credit");
       });
@@ -2648,8 +2974,10 @@ const BudgetEngine = (() => {
     // every purchase. Spending against a funded category lowers the balance
     // and the reservation together, leaving this figure where it was.
     const startISO = walkStartISO(s);
-    const start = projectedBalance(s) - totalReserved(s);
-    const events = horizonEvents(s, opts);
+    const credit = creditState(s);
+    // With the cards left out, so is the money being held for them.
+    const start = projectedBalance(s) - (opts && opts.excludeCredit ? totalUnspent(s) : totalReserved(s, credit));
+    const events = horizonEvents(s, opts, credit);
 
     // The Safe To Spend window runs to the next payday inclusive, taken from
     // the pay schedule so that marking a paycheck received can never move it.
@@ -2724,8 +3052,8 @@ const BudgetEngine = (() => {
   function tightestPoint(s) {
     return cashFlowOutlook(s).afterLow;
   }
-  // Where the month lands if every expected paycheck arrives and every unpaid
-  // bill goes out. The reassuring counterpart to the numbers above.
+  // Where the month lands, after money set aside, once every pay day still ahead
+  // has arrived and every unpaid bill has gone out. A late paycheck is not in it. The reassuring counterpart to the numbers above.
   function monthEndBalance(s) {
     return cashFlowOutlook(s).monthEnd;
   }
@@ -2835,7 +3163,7 @@ const BudgetEngine = (() => {
   // last week but never ticked lands its whole amount on the number now.
   function noteLateBills(s) {
     const startISO = walkStartISO(s);
-    const late = carriedItems(s).filter(c => c.kind === "bill").map(c => ({
+    const late = carriedItems(s).filter(c => c.kind !== "tithe").map(c => ({
       id: c.id, label: c.label + " " + Util.fmtMonthShort(c.month).slice(0, 3), amount: c.amount
     }));
     (s.bills || []).forEach(b => {
@@ -3127,10 +3455,18 @@ const BudgetEngine = (() => {
   // down every time, making the forecast worse the earlier in the month you
   // looked at it. A month with no payment counts as zero; skipping those made
   // $900 in February and $300 in July read as $600 a month.
+  //
+  // What was charged to a card in the same month comes off. Paying $1,500 on a
+  // card that $1,200 went onto moves the debt by $300, not by $1,500.
   function observedDebtPace(s, monthsBack) {
     const byMonth = debtPaymentsByMonth(s);
     const first = Object.keys(byMonth).filter(m => VALID_YM.test(m) && m < s.currentMonth).sort()[0];
     if (!first) return null;
+    (s.transactions || []).forEach(t => {
+      if (t && t.paymentType === "credit" && t.categoryType !== "debt" && chargeDebt(s, t)) {
+        byMonth[t.month] = num(byMonth[t.month]) - num(t.amount);
+      }
+    });
     const months = [];
     for (let m = Util.prevMonthYM(s.currentMonth); m >= first && months.length < (monthsBack || 3); m = Util.prevMonthYM(m)) {
       months.unshift(m);
@@ -3173,18 +3509,27 @@ const BudgetEngine = (() => {
 
      Payments already made this month go too. They are off the balance, so
      without them the projection paid this month twice and the date moved a
-     month closer every time a payment was ticked. */
+     month closer every time a payment was ticked.
+
+     Purchases still waiting to be paid are named as well. Everything else in
+     here has the card paying them off in full when they fall due, so they are
+     not part of what the monthly payment is working through. */
   function debtProjectionBasis(s) {
     const pace = debtPace(s);
     const paid = {}, takenOff = {};
+    const credit = creditState(s);
     (s.debts || []).forEach(d => {
-      const p = debtPaidIn(s, d.id, s.currentMonth);
-      if (p > 0) { paid[d.id] = p; takenOff[d.id] = debtTakenOff(s, d.id, s.currentMonth); }
+      const cards = num(credit.clearedNow[d.id]);
+      const p = Math.max(0, cents(debtPaidIn(s, d.id, s.currentMonth) - cards));
+      if (p > 0) {
+        paid[d.id] = p;
+        takenOff[d.id] = Math.max(0, cents(debtTakenOff(s, d.id, s.currentMonth) - cards));
+      }
     });
     return {
       startMonth: s.currentMonth, strategy: debtStrategy(s),
       holdTotal: pace.extra > 0 ? pace.perMonth : 0,
-      paidThisMonth: paid, takenOffThisMonth: takenOff
+      paidThisMonth: paid, takenOffThisMonth: takenOff, cardSpending: credit.inBalance
     };
   }
   function categorySpent(s, id) {
@@ -3236,8 +3581,13 @@ const BudgetEngine = (() => {
   function categoryReserve(s, id) {
     return Math.max(0, categoryFunded(s, id) - categorySpent(s, id));
   }
-  function totalReserved(s) {
+  function totalUnspent(s) {
     return (s.spendingCategories || []).reduce((a, c) => a + categoryReserve(s, c.id), 0);
+  }
+  // Everything set aside: what is not spent yet, plus what was spent on a card
+  // that still has to be paid.
+  function totalReserved(s, credit) {
+    return cents(totalUnspent(s) + (credit || creditState(s)).setAside);
   }
   // The share of this month's expected income that has actually landed, which
   // is what "fund my share" funds. Capped at 1 so a three-payday month cannot
@@ -3314,6 +3664,205 @@ const BudgetEngine = (() => {
     const prev = Util.prevMonthYM(month);
     const remaining = categoryRemainingIn(s, cat, prev);
     return remaining > 0 ? Math.round(remaining * 100) / 100 : 0;
+  }
+
+  /* Next month's rollovers were worked out once, on the 1st, from whatever had
+     been logged by then. Importing the last week of August in September left
+     September carrying money August had already spent.
+
+     So a change to a closed month's spending moves the rollovers after it by
+     the same amount. A category cleared to $0 in the review stays cleared.
+     Returns the whole monthlyRollover map, or null when nothing moves. */
+  function rolloverAfter(before, after, months) {
+    const from = months.filter(m => VALID_YM.test(m) && m < before.currentMonth).sort()[0];
+    if (!from) return null;
+    const map = { ...(before.monthlyRollover || {}) };
+    let moved = false;
+    for (let m = Util.nextMonthYM(from), n = 0; m <= before.currentMonth && n < 600; m = Util.nextMonthYM(m), n++) {
+      if (!map[m]) continue;
+      const prev = Util.prevMonthYM(m);
+      const forMonth = { ...map[m] };
+      (before.spendingCategories || []).forEach(c => {
+        const was = categoryRemainingIn(before, c, prev);
+        const now = categoryRemainingIn({ ...after, monthlyRollover: map }, c, prev);
+        const stored = num(forMonth[c.id]);
+        if (Math.abs(now - was) < 0.005 || (stored <= 0 && was > 0.004)) return;
+        const next = Math.max(0, cents((stored > 0 ? stored : was) + now - was));
+        if (next > 0) forMonth[c.id] = next; else delete forMonth[c.id];
+        moved = true;
+      });
+      map[m] = forMonth;
+    }
+    return moved ? map : null;
+  }
+
+  /* ---------- ONE WAY TO CHANGE THE LEDGER ----------
+     A transaction can be money off a debt, money onto a card, the payment behind
+     a ticked bill, and part of what last month carried forward, all at once.
+     Every screen used to look after the ones it knew about: the bulk editor
+     filed payments under a bill without marking it paid, and moving a payment
+     off a bill left the bill ticked with nothing behind it.
+
+     change: { add: [txn], edit: [{ id, ...fields to set }], remove: [id],
+               bills: { txnId: billId } for a payment of a bill that is filed
+                      somewhere else, or of tithe,
+               noTick: Set of ids whose bill is already dealt with,
+               learn: remember the merchants filed under a bill here }
+     Returns { patch, appended }. When `appended` is true nothing already in the
+     ledger moved, so the caller can send patch.transactions as an append of
+     `added` rather than rewriting the list. */
+  function changeTransactions(s, change) {
+    const byId = new Map((s.transactions || []).filter(Boolean).map(t => [t.id, t]));
+    const edits = [];
+    (change.remove || []).forEach(id => { if (byId.has(id)) edits.push({ old: byId.get(id), next: null }); });
+    (change.edit || []).forEach(e => {
+      const old = byId.get(e.id);
+      if (!old) return;
+      const next = { ...old, ...e };
+      Object.keys(next).forEach(k => { if (next[k] === undefined) delete next[k]; });
+      edits.push({ old, next });
+    });
+    (change.add || []).forEach(t => edits.push({ old: null, next: t }));
+
+    const res = DebtEngine.applyChanges(s.debts, s.transactions, edits, t => {
+      const d = t.paymentType === "credit" && t.categoryType !== "debt" ? cardDebt(s, t.cardId) : null;
+      return d ? d.id : null;
+    }, Util.todayISO());
+    const patch = { transactions: res.transactions };
+    if ((s.debts || []).some((d, i) => d !== res.debts[i])) patch.debts = res.debts;
+
+    // Ticks that point at a changed transaction, then ticks for new filings.
+    let paid = billsPaidWithoutTxns(s, change.remove || []) || s.billsPaid || {};
+    const billMap = { ...(s.billMap || {}) };
+    let relearned = false, ticked = 0;
+    const merchantOf = t => t.merchantKey || ImportEngine.normalizeMerchantKey(ImportEngine.cleanDescription(t.note || ""));
+    const put = (month, key, rec) => {
+      const forMonth = { ...(paid[month] || {}) };
+      if (rec) forMonth[key] = rec; else delete forMonth[key];
+      paid = { ...paid, [month]: forMonth };
+    };
+    const billOf = key => isTitheKey(key) ? "tithe" : String(key).split(":")[0];
+    // Oldest first, so a run of weekly payments fills its dates in order.
+    edits.slice().sort((a, b) => {
+      const x = String((a.next || {}).date || ""), y = String((b.next || {}).date || "");
+      return x < y ? -1 : x > y ? 1 : 0;
+    }).forEach(({ old, next }) => {
+      if (!next) return;
+      if (old) {
+        Object.keys(paid).forEach(m => Object.keys(paid[m] || {}).forEach(k => {
+          const rec = paid[m][k];
+          if (!rec || rec.txnId !== next.id) return;
+          const mine = old.categoryType === "bill" && old.categoryId === billOf(k);
+          const left = next.categoryId !== old.categoryId && (mine || next.categoryType !== "spending");
+          if (left && next.categoryId !== billOf(k)) {
+            put(m, k, null);
+            const merchant = merchantOf(next);
+            if (merchant && billMap[merchant] === billOf(k)) { delete billMap[merchant]; relearned = true; }
+          } else if (cents(num(rec.amount)) !== cents(num(next.amount)) || rec.paidDate !== next.date) {
+            put(m, k, { ...rec, amount: cents(num(next.amount)), paidDate: next.date });
+          }
+        }));
+      }
+      if (change.noTick && change.noTick.has(next.id)) return;
+      const billId = (change.bills || {})[next.id] || (next.categoryType === "bill" ? next.categoryId : null);
+      if (!billId || (billId !== "tithe" && !(s.bills || []).some(b => b && b.id === billId))) return;
+      if (change.learn && merchantOf(next) && billMap[merchantOf(next)] !== billId) {
+        billMap[merchantOf(next)] = billId;
+        relearned = true;
+      }
+      const slot = billSlotForPayment({ ...s, billsPaid: paid }, billId, next.date || Util.todayISO(), next.id, true, next.amount);
+      if (!slot) return;
+      const there = (paid[slot.month] || {})[slot.key];
+      const rec = {
+        paid: true, paidDate: next.date || Util.todayISO(), amount: cents(num(next.amount)),
+        createdAt: (there && there.createdAt) || Date.now(), source: next.source === "import" && !old ? "import" : "manual", txnId: next.id
+      };
+      if (slot.month < s.currentMonth && (((s.carryOver || {})[slot.month] || {}).bills || {})[slot.key]) rec.settledIn = s.currentMonth;
+      if (!there || there.txnId !== next.id) ticked++;
+      put(slot.month, slot.key, rec);
+    });
+    if (paid !== (s.billsPaid || {})) patch.billsPaid = paid;
+    if (relearned) patch.billMap = billMap;
+
+    const months = [];
+    edits.forEach(({ old, next }) => [old, next].forEach(t => { if (t && t.categoryId) months.push(String(t.month || "")); }));
+    const rolled = rolloverAfter(s, { ...s, transactions: res.transactions }, months);
+    if (rolled) patch.monthlyRollover = rolled;
+
+    const ids = new Set((change.add || []).map(t => t.id));
+    const added = res.transactions.filter(t => ids.has(t.id));
+    const kept = res.transactions.length - added.length === (s.transactions || []).length &&
+      (s.transactions || []).every((t, i) => t === res.transactions[i]);
+    return { patch, added, ticked, appended: added.length > 0 && kept };
+  }
+
+  /* What a statement already shows as paid or received, for items the wizard is
+     setting up from it. They used to go in with nothing against them, so rent
+     that left on the 3rd was still held back on the 19th.
+
+     found: { bills: [{ id, rows }], income: [{ id, rows }] }, each row
+     { date, amount, description, pending }; about: { paymentType, person }.
+     Only rows from this month, or ones that settle something still owed. */
+  function settleFromStatement(s, found, about) {
+    const anchor = latestAnchor(s);
+    const today = Util.todayISO();
+    const add = [], noTick = new Set();
+    let paid = s.billsPaid || {};
+    const log = (s.incomeLog || []).slice(), newIncome = [];
+    const oldest = rows => (rows || []).filter(r => isRealDate(r.date) && r.date <= today)
+      .slice().sort((a, b) => (a.date < b.date ? -1 : 1));
+    const same = (a, b) => cents(num(a)) === cents(num(b));
+    // Posted on the statement, so a balance confirmed that same day has it.
+    const mark = r => anchor && anchor.id && r.date === anchor.date && !r.pending ? { inBalance: anchor.id } : {};
+    const used = new Set();
+    Object.keys(paid).forEach(m => Object.keys(paid[m] || {}).forEach(k => { if ((paid[m][k] || {}).txnId) used.add(paid[m][k].txnId); }));
+    (found.bills || []).forEach(({ id, rows }) => oldest(rows).forEach(r => {
+      const view = { ...s, billsPaid: paid };
+      const month = r.date.slice(0, 7);
+      const known = (s.transactions || []).find(t => t && !used.has(t.id) && t.categoryType !== "debt" && same(t.amount, r.amount) &&
+        daysApart(t.date, r.date) <= ((t.source || "manual") === "manual" ? 3 : 0));
+      const taken = (s.transactions || []).some(t => t && used.has(t.id) && t.date === r.date && same(t.amount, r.amount));
+      if (taken) return;
+      const slot = billSlotForPayment(view, id, r.date, known ? known.id : "", true, r.amount);
+      if (!slot) return;
+      const owed = carriedItems(view).some(c => c.id === slot.month + "|" + slot.key);
+      if (month !== s.currentMonth && slot.month !== s.currentMonth && !owed) return;
+      let txn = known;
+      if (!txn) {
+        txn = {
+          id: Util.uuid(), date: r.date, month, amount: cents(num(r.amount)), categoryId: id, categoryType: "bill",
+          note: String(r.description || "").toUpperCase().slice(0, 60), paymentType: about.paymentType || "cash",
+          cardId: null, person: about.person, createdAt: Date.now(), source: "import", ...mark(r)
+        };
+        const merchant = ImportEngine.normalizeMerchantKey(r.description || "");
+        if (merchant) txn.merchantKey = merchant;
+        if (r.pending) txn.pending = true;
+        add.push(txn);
+        noTick.add(txn.id);
+      }
+      used.add(txn.id);
+      const rec = { paid: true, paidDate: txn.date, amount: cents(num(txn.amount)), createdAt: Date.now(), source: "import", txnId: txn.id };
+      if (owed) rec.settledIn = s.currentMonth;
+      paid = { ...paid, [slot.month]: { ...(paid[slot.month] || {}), [slot.key]: rec } };
+    }));
+    (found.income || []).forEach(({ id, rows }) => oldest(rows).forEach(r => {
+      const inc = (s.income || []).find(i => i && i.id === id);
+      const slot = inc && !r.pending ? paycheckSlot(s, inc, r.date, log) : null;
+      if (!slot || (r.date.slice(0, 7) !== s.currentMonth && slot.month !== s.currentMonth)) return;
+      const entry = {
+        id: Util.uuid(), incomeId: id, label: String(inc.label || "INCOME"), amount: cents(num(r.amount)), date: r.date,
+        month: slot.month, person: about.person, note: "", tithe: true, createdAt: Date.now(), source: "import", ...mark(r)
+      };
+      if (slot.landingIndex !== undefined) entry.landingIndex = slot.landingIndex;
+      log.push(entry);
+      newIncome.push(entry);
+    }));
+    const out = changeTransactions({ ...s, billsPaid: paid }, { add, noTick });
+    const patch = { ...out.patch };
+    if (!add.length) delete patch.transactions;
+    if (paid !== (s.billsPaid || {})) patch.billsPaid = out.patch.billsPaid || paid;
+    if (newIncome.length) patch.incomeLog = log;
+    return patch;
   }
 
   // Patch that walks currentMonth up to today's month, filling in each
@@ -3429,14 +3978,15 @@ const BudgetEngine = (() => {
     totalUnpaidCredit, safeToSpend, tightestPoint, spendingBudgetedTotal, totalBudgeted, extraForDebt,
     debtPaymentsByMonth, observedDebtPace, debtPace, debtProjectionBasis, debtPaidIn, debtMinStillDue,
     unpaidCreditByCard, creditKey, isCreditKey, carriedItems, carriedSettled, carriedTotal, monthEndCarry,
-    isRealDate, needsNextDate, nextDateFor, withNextDate, reschedulePatch, landingIndexFor, countsInDays,
+    isRealDate, needsNextDate, nextDateFor, withNextDate, reschedulePatch, countsInDays,
     billProgress, titheDue, firstDayIn, billSlotForPayment,
     latestAnchor, hasAnchor, isAfterAnchor, projectedBalance, billPaymentsSinceAnchor,
     unpaidBillsTotal, unpaidTithe, unpaidDebtMins, unpaidObligations, incomeStillExpected,
     remainingMonthEvents, horizonEvents, cashFlowOutlook, monthEndBalance, overdueIncome, daysInMonthOf,
     shortfallReport, safeToSpendReport, tightestPointReport, whatIfSafeToSpend, whatIfTightest,
     categorySpent, rolloverAmount, categoryRemaining, personSpent,
-    categoryTarget, categoryFunded, totalFunded, categoryReserve, totalReserved,
+    categoryTarget, categoryFunded, totalFunded, categoryReserve, totalReserved, totalUnspent, creditState,
+    nearestLanding, paycheckSlot, debtMinSchedule, missedMinimums, debtPaidToward, cardDebt, changeTransactions, settleFromStatement,
     fundedShare, fundingPlan, fundingPlanTotal,
     categoryTxns, uncategorizedTxns, uncategorizedSpent,
     categorySpentIn, rolloverAmountIn, categoryRemainingIn, rolloverCandidate, autoAdvancePatch,
@@ -3538,9 +4088,13 @@ const DebtEngine = (() => {
     // Wound back to the start of the month, so a payment already made is played
     // through as part of it rather than on top of it.
     const paid = o.paidThisMonth || {}, takenOff = o.takenOffThisMonth || paid;
-    const sim = prepare((debtsInput || []).map(d => (Number(d.balance) || 0) > 0 && takenOff[d.id]
-      ? { ...d, balance: Number(d.balance) + takenOff[d.id] } : d), o.strategy);
-    if (!sim.length) return empty;
+    // Card purchases that will be paid in full when they fall due next month.
+    const spending = o.cardSpending || {};
+    const sim = prepare((debtsInput || []).map(d => (Number(d.balance) || 0) > 0 && (takenOff[d.id] || spending[d.id])
+      ? { ...d, balance: Math.max(0, cents(Number(d.balance) - (Number(spending[d.id]) || 0))) + (takenOff[d.id] || 0) } : d), o.strategy);
+    const spendingOnly = (debtsInput || []).filter(d => (Number(d.balance) || 0) > 0 &&
+      (Number(spending[d.id]) || 0) > 0 && !sim.some(x => x.id === d.id));
+    if (!sim.length && !spendingOnly.length) return empty;
     let paidAlready = Object.keys(paid).reduce((a, id) => a + (Number(paid[id]) || 0), 0);
     const holdTotal = Math.max(0, Number(o.holdTotal) || 0);
 
@@ -3603,6 +4157,12 @@ const DebtEngine = (() => {
     // Anything still standing after the cap is not on a payoff path at all.
     // Naming the debts whose minimum cannot cover their own interest is more
     // use than a date that will never arrive.
+    // A card with nothing on it but this month's purchases is clear next month.
+    const [nextYear, nextMonth] = Util.nextMonthYM(o.startMonth || Util.currentMonthYM()).split("-").map(Number);
+    spendingOnly.forEach(d => {
+      payoff[d.id] = `${monthNames[nextMonth - 1]} ${nextYear}`;
+      iter = Math.max(iter, 1);
+    });
     const stuck = sim.filter(d => d.balance > 0).map(d => d.id);
     const neverPaysOff = stuck.length > 0;
 
@@ -3712,7 +4272,90 @@ const DebtEngine = (() => {
     return next;
   }
 
-  return { project, simulate, applyPayment, withApplied, principalSplit, extraNeededForMonths, isRevolving };
+  /* ---------- WHAT A LEDGER ENTRY DOES TO A BALANCE ----------
+     A payment brings a debt down. A purchase on a card linked to it puts it up:
+     left out, paying the card for the month's shopping took the shopping off a
+     balance it had never been added to, and the debt looked smaller every month
+     without being paid.
+
+     A balance typed in by hand is the word of the lender, so it already holds
+     everything up to then. balanceSet is that figure, balanceSetOn and
+     balanceSetAt say when it was typed, and only what happened since moves it. */
+  function sinceBalance(d, t) {
+    const on = String(d.balanceSetOn || "");
+    if (t.date > on) return true;
+    return t.date === on && (Number(t.createdAt) || 0) > (Number(d.balanceSetAt) || 0);
+  }
+  function withoutStamps(t) {
+    const next = { ...t };
+    delete next.debtApplied; delete next.debtAdded; delete next.chargedDebtId;
+    return next;
+  }
+  const isDated = d => !!d.balanceSetOn && d.balanceSet != null;
+  const isChargeOn = (t, d) => !!(t && t.debtAdded != null && t.chargedDebtId === d.id);
+
+  /* The debts and transactions after `edits`, a list of { old, next } with
+     either side null. `chargedTo(txn)` names the debt a card purchase goes on.
+
+     With a dated balance everything since then is counted again from the figure
+     that was typed, in the order it was logged. That is what makes undoing the
+     first of two payments right when the second one overpaid, since what the
+     second takes off depends on the first. It also means that if two phones
+     write at once and one balance is lost, the next change puts it right.
+     A balance from before dates were kept has no starting point to replay from,
+     so the change is applied to it directly. */
+  function applyChanges(debts, txns, edits, chargedTo, today) {
+    const swap = new Map(), added = [];
+    edits.forEach(e => {
+      const next = e.next ? withoutStamps(e.next) : null;
+      if (e.old) swap.set(e.old.id, next); else if (next) added.push(next);
+    });
+    const touches = (t, d) => isPaymentOn(t, d) || isChargeOn(t, d) || (!!t && chargedTo(t) === d.id);
+    let list = (txns || []).map(t => t && swap.has(t.id) ? swap.get(t.id) : t).filter(Boolean).concat(added);
+    const fresh = new Set(edits.map(e => e.next && e.next.id).filter(Boolean));
+    const stamp = (id, fields) => { list = list.map(t => t.id === id ? { ...t, ...fields } : t); };
+    const out = (debts || []).map(d => {
+      if (!d || !edits.some(e => touches(e.old, d) || touches(e.next, d))) return d;
+      let balance = Number(d.balance) || 0;
+      if (!isDated(d)) {
+        edits.forEach(({ old, next }) => {
+          if (isPaymentOn(old, d)) balance = undoPayment({ ...d, balance }, old);
+          if (isChargeOn(old, d)) balance = cents(Math.max(0, balance - (Number(old.debtAdded) || 0)));
+          if (!next) return;
+          const amount = Number(next.amount) || 0;
+          if (isPaymentOn(next, d)) {
+            stamp(next.id, { debtApplied: cents(Math.max(0, Math.min(balance, amount))) });
+            balance = cents(Math.max(0, balance - amount));
+          } else if (chargedTo(next) === d.id && (isChargeOn(old, d) || next.date === today)) {
+            stamp(next.id, { debtAdded: cents(amount), chargedDebtId: d.id });
+            balance = cents(balance + amount);
+          }
+        });
+        return { ...d, balance };
+      }
+      balance = Math.max(0, Number(d.balanceSet) || 0);
+      list.filter(t => isPaymentOn(t, d) || isChargeOn(t, d) || (fresh.has(t.id) && chargedTo(t) === d.id))
+        .sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0))
+        .forEach(t => {
+          const amount = cents(Number(t.amount) || 0), counts = sinceBalance(d, t);
+          if (isPaymentOn(t, d)) {
+            const applied = counts ? Math.max(0, Math.min(balance, amount)) : 0;
+            balance = cents(balance - applied);
+            if (counts || fresh.has(t.id)) stamp(t.id, { debtApplied: cents(applied) });
+          } else if (counts) {
+            balance = cents(balance + amount);
+            stamp(t.id, { debtAdded: amount, chargedDebtId: d.id });
+          }
+        });
+      return { ...d, balance };
+    });
+    return { debts: out, transactions: list };
+  }
+
+  return {
+    project, simulate, applyPayment, withApplied, applyChanges, sinceBalance,
+    principalSplit, extraNeededForMonths, isRevolving
+  };
 })();
 
 /* ============================================================
@@ -4509,6 +5152,33 @@ const ImportEngine = (() => {
   // is often recorded some days off from when it actually cleared.
   const FUZZY_DAYS = 3;
   const FUZZY_DAYS_DEBT = 10;
+  /* Which rows of an import are already in the ledger. One entry per row:
+     null, { exact: true } or { near: txn }. A null row is one not to check.
+
+     Every stored purchase answers for one row and no more. Exact repeats are
+     taken out first, then what is left is paired off closest date first. One
+     $20 lunch typed in by hand used to be the "match" for every $20 row within
+     three days of it, and all but one of them were real and never imported. */
+  function matchStored(cands, existing) {
+    const pool = (existing || []).filter(Boolean).slice();
+    const out = (cands || []).map(c => c && takeExactDupe(c, pool) ? { exact: true } : null);
+    const pairs = [];
+    out.forEach((hit, i) => {
+      if (hit || !cands[i]) return;
+      pool.forEach((t, j) => {
+        if (findFuzzyMatch(cands[i], [t])) {
+          pairs.push({ i, j, gap: Math.abs(Date.parse(cands[i].date) - Date.parse(t.date)) });
+        }
+      });
+    });
+    const used = new Set();
+    pairs.sort((a, b) => a.gap - b.gap || a.i - b.i).forEach(p => {
+      if (out[p.i] || used.has(p.j)) return;
+      used.add(p.j);
+      out[p.i] = { near: pool[p.j] };
+    });
+    return out;
+  }
   function findFuzzyMatch(cand, existing) {
     const amt = Math.round(Math.abs(Number(cand.amount) || 0) * 100);
     const cDate = new Date(cand.date + "T00:00:00");
@@ -4594,7 +5264,9 @@ const ImportEngine = (() => {
         amt: Math.abs(signed),
         day: Number(String(it.date).slice(8, 10)) || 0,
         date: String(it.date),
-        month: String(it.date).slice(0, 7)
+        month: String(it.date).slice(0, 7),
+        description: cleanDescription(it.description) || String(it.description || ""),
+        pending: !!it.pending
       });
     }
     const spanMonths = Math.max(1, Object.keys(allMonths).length);
@@ -4637,7 +5309,10 @@ const ImportEngine = (() => {
             occurrences: cl.length,
             spread: Math.round(spread * 100) / 100,
             // Pre-ticked in the wizard only when it looks unambiguous.
-            confident: monthCount >= Math.min(3, spanMonths) && spread <= 0.15
+            confident: monthCount >= Math.min(3, spanMonths) && spread <= 0.15,
+            // The payments it was worked out from, so the ones that have
+            // already happened can go in as paid.
+            rows: cl.map(r => ({ date: r.date, amount: r.amt, description: r.description, pending: r.pending }))
           };
           Object.assign(prop, cadenceOf(cl.map(r => r.date)));
           if (g.isDeposit) income.push(prop); else bills.push(prop);
@@ -4660,7 +5335,7 @@ const ImportEngine = (() => {
     csvParse, parseAmountCell, textParse, closingBalanceOf, balanceChainScore,
     computePasteFingerprint, computeCsvFingerprint,
     normalizeMerchantKey, normalizeDescForCompare, cleanDescription,
-    isExactDupe, takeExactDupe, repeatedRows, findFuzzyMatch,
+    isExactDupe, takeExactDupe, repeatedRows, findFuzzyMatch, matchStored,
     detectRecurring, median
   };
 })();
@@ -5117,10 +5792,18 @@ const UI = (() => {
     return false;
   }
 
-  // Called for new payments, edits and deletes; the arithmetic is in DebtEngine
-  // so the tests can reach it.
-  const applyDebtDelta = DebtEngine.applyPayment;
-  const withDebtApplied = DebtEngine.withApplied;
+  // Every screen that adds, edits or removes a transaction sends it through here.
+  // What else has to move with it (a debt's balance, a bill's tick, last month's
+  // rollover) is worked out in BudgetEngine.changeTransactions, where the tests
+  // can reach it. New rows still go out as an append when nothing older moved,
+  // so two phones logging at once don't overwrite each other.
+  async function writeTransactions(s, change, extra) {
+    const res = BudgetEngine.changeTransactions(s, change);
+    const patch = { ...res.patch };
+    if (res.appended) patch.transactions = DataService.appendTxns(res.added);
+    await DataService.update({ ...patch, ...(extra || {}) });
+    return res;
+  }
 
   /* ------------- SETUP FLOW ------------- */
   function renderSetup() {
@@ -6094,7 +6777,7 @@ const UI = (() => {
     // expected paycheck lands and every unpaid bill goes out. Answers "am I
     // actually in trouble, or just early?" without touching the hero.
     const outlookHtml = anchored ? `
-      <div class="sub-label" style="margin-top:8px;" data-learn="WHERE YOUR BALANCE ENDS THIS CALENDAR MONTH IF EVERY EXPECTED PAYCHECK ARRIVES AND EVERY UNPAID BILL GOES OUT. THE TWO FIGURES ABOVE ONLY EVER COUNT MONEY YOU ALREADY HAVE PLUS PAY DAYS STILL TO COME."><span class="stat-lbl">MONTH ENDS AT</span> <span class="stat-val">${Util.esc(Util.fmtMoney(outlook.monthEnd, 0))}</span>${stillExpected > 0 ? ` <span class="stat-lbl">· ${Util.esc(Util.fmtMoney(stillExpected, 0))} STILL TO COME IN</span>` : ""}</div>
+      <div class="sub-label" style="margin-top:8px;" data-learn="WHAT IS LEFT ON THE LAST DAY OF THIS MONTH ONCE EVERY PAY DAY STILL AHEAD HAS ARRIVED AND EVERY UNPAID BILL HAS GONE OUT, WITH MONEY YOU SET ASIDE TAKEN OFF. A PAYCHECK THAT IS ALREADY LATE IS LEFT OUT UNTIL YOU LOG IT. THE TWO FIGURES ABOVE ONLY EVER COUNT MONEY YOU ALREADY HAVE PLUS PAY DAYS STILL TO COME."><span class="stat-lbl">MONTH ENDS AT</span> <span class="stat-val">${Util.esc(Util.fmtMoney(outlook.monthEnd, 0))}</span>${stillExpected > 0 ? ` <span class="stat-lbl">· ${Util.esc(Util.fmtMoney(stillExpected, 0))} STILL TO COME IN</span>` : ""}</div>
       ${overdueInc.length ? `<div class="sub-label text-danger" style="margin-top:8px;" data-learn="A PAY DAY HAS GONE BY WITH NOTHING MARKED RECEIVED. IT IS NOT COUNTED ANYWHERE ABOVE — MONEY THAT WAS DUE AND HASN'T ARRIVED ISN'T MONEY YOU CAN SPEND. IMPORT OR TICK IT OFF AND EVERY FIGURE HERE UPDATES.">${overdueInc.length} PAY DAY${overdueInc.length === 1 ? "" : "S"} PASSED, NOTHING RECEIVED · ${Util.esc(overdueInc.map(i => i.label).join(", ").slice(0, 40))}</div>` : ""}` : "";
 
     // Gap notice: what the app projected vs what was actually confirmed. Purely
@@ -7027,19 +7710,17 @@ const UI = (() => {
     const type = spending.some(c => c.id === catId) ? "spending" : (bills.some(b => b.id === catId) ? "bill" : "spending");
     const idSet = new Set(ids);
     const mapUpdates = {};
-    const newTxns = (s.transactions || []).map(t => {
-      if (!idSet.has(t.id)) return t;
-      if (t.categoryType === "debt") return t; // safety: debt txns excluded upstream but re-guard here
+    const edit = [];
+    (s.transactions || []).forEach(t => {
+      if (!t || !idSet.has(t.id)) return;
+      if (t.categoryType === "debt") return; // safety: debt txns excluded upstream but re-guard here
       const key = t.merchantKey || ImportEngine.normalizeMerchantKey(ImportEngine.cleanDescription(t.note || ""));
-      const updated = { ...t, categoryId: catId, categoryType: type };
-      if (updated.needsCategory) delete updated.needsCategory;
+      edit.push({ id: t.id, categoryId: catId, categoryType: type, needsCategory: undefined });
       if (key) mapUpdates[key] = catId;
-      return updated;
     });
-    const patch = { transactions: newTxns };
-    if (Object.keys(mapUpdates).length) patch.merchantMap = { ...(s.merchantMap || {}), ...mapUpdates };
+    const extra = Object.keys(mapUpdates).length ? { merchantMap: { ...(s.merchantMap || {}), ...mapUpdates } } : null;
     try {
-      await DataService.update(patch);
+      await writeTransactions(s, { edit, learn: true }, extra);
       Object.keys(bulkSelection).forEach(k => delete bulkSelection[k]);
       bulkStagedCategoryId = null;
       bulkPickerOpen = false;
@@ -7048,26 +7729,15 @@ const UI = (() => {
     } catch (e) { alert("COULDN'T SAVE; CHECK CONNECTION"); console.warn(e); }
   }
 
-  // Bulk delete. Mirrors deleteTxn(), including reversing any debt balance the
-  // deleted rows had applied — applyDebtDelta is a no-op for non-debt rows, and
-  // debt rows can't be checked today, but chaining it keeps the two delete paths
-  // behaving identically if that ever changes.
+  // Bulk delete. The same path as deleteTxn(), so the two cannot disagree.
   async function deleteBulkTxns(s) {
     const ids = Object.keys(bulkSelection).filter(id => bulkSelection[id]);
     if (!ids.length) return;
     const idSet = new Set(ids);
     const removed = (s.transactions || []).filter(t => idSet.has(t.id));
     if (!removed.length) return;
-    let debts = s.debts;
-    removed.forEach(t => { debts = applyDebtDelta(debts, t, null); });
-    const patch = {
-      transactions: (s.transactions || []).filter(t => !idSet.has(t.id)),
-      debts: debts
-    };
-    const ticks = BudgetEngine.billsPaidWithoutTxns(s, ids);
-    if (ticks) patch.billsPaid = ticks;
     try {
-      await DataService.update(patch);
+      await writeTransactions(s, { remove: ids });
       removed.forEach(t => closeTxnEditor(t.id));
       Object.keys(bulkSelection).forEach(k => delete bulkSelection[k]);
       bulkStagedCategoryId = null;
@@ -7077,9 +7747,17 @@ const UI = (() => {
     } catch (e) { alert("COULDN'T DELETE; CHECK CONNECTION"); console.warn(e); }
   }
 
+  // Emptying the log is a fresh start, not a correction of every purchase in it,
+  // so debts and rollovers stay where they are and it does not go through
+  // writeTransactions.
   async function clearAllTransactions(s) {
     try {
       const patch = { transactions: [] };
+      // With the payments gone there is nothing left to count forward from the
+      // balance that was typed, so today's becomes the one to count from.
+      if ((s.debts || []).some(d => d && d.balanceSetOn)) {
+        patch.debts = s.debts.map(d => d && d.balanceSetOn ? { ...d, ...typedBalance(d.balance) } : d);
+      }
       const ticks = BudgetEngine.billsPaidWithoutTxns(s, (s.transactions || []).map(t => t && t.id));
       if (ticks) patch.billsPaid = ticks;
       await DataService.update(patch);
@@ -7377,8 +8055,8 @@ const UI = (() => {
     // next time it's opened and saved.
     const isDebtTxn = edCategoryType === "debt";
     const paymentType = isDebtTxn ? "cash" : ed.form.paymentType;
-    const updated = withDebtApplied(s.debts, old, {
-      ...old,
+    const change = {
+      id,
       amount: Math.round(amount * 100) / 100,
       categoryId: edCategoryId,
       categoryType: edCategoryType,
@@ -7386,69 +8064,32 @@ const UI = (() => {
       person: person,
       note: (ed.form.note || "").toUpperCase().slice(0, 60),
       cardId: paymentType === "credit" ? (ed.form.cardId || null) : null,
-      source: old.source || "manual"
-    });
-    // Assigning a category to a previously-import-with-no-category txn:
-    // clear the flag and also update merchantMap so future imports learn from it.
-    if (updated.categoryId) delete updated.needsCategory;
-    const patch = {
-      transactions: (s.transactions||[]).map(x => x.id === id ? updated : x),
-      debts: applyDebtDelta(s.debts, old, updated),
-      ...miscPatch
+      source: old.source || "manual",
+      // Assigning a category to a previously-import-with-no-category txn clears
+      // the flag, and below also updates merchantMap so future imports learn.
+      needsCategory: undefined
     };
-    if (updated.categoryId && old.source === "import" && (old.needsCategory || !old.categoryId)) {
-      const key = old.merchantKey || ImportEngine.normalizeMerchantKey(old.note || updated.note || "");
-      if (key) patch.merchantMap = { ...(s.merchantMap || {}), [key]: updated.categoryId };
+    const extra = { ...miscPatch };
+    if (old.source === "import" && (old.needsCategory || !old.categoryId)) {
+      const key = old.merchantKey || ImportEngine.normalizeMerchantKey(old.note || change.note || "");
+      if (key) extra.merchantMap = { ...(s.merchantMap || {}), [key]: edCategoryId };
     }
     // Filing a transaction under a bill is the clearest statement there is that
-    // this payment IS that bill, so treat it as one: mark the bill paid for the
-    // month the payment lands in, linked to this transaction so the balance
-    // counts it once, and teach billMap so the next import matches it without
-    // asking. This is the same learning the import review does, reached from
-    // the transaction instead of from the statement.
-    if (edCategoryType === "bill") {
-      const targetBill = (s.bills || []).find(b => b.id === edCategoryId);
-      if (targetBill) {
-        // The date this payment is for, not always the bill's first one of the
-        // month: filing the third week's payment used to tick the first week.
-        const slot = BudgetEngine.billSlotForPayment(s, targetBill.id, updated.date || Util.todayISO(), updated.id, true);
-        if (slot) {
-          const allPaid = { ...(s.billsPaid || {}) };
-          const forMonth = { ...(allPaid[slot.month] || {}) };
-          const existing = forMonth[slot.key];
-          forMonth[slot.key] = {
-            paid: true,
-            paidDate: updated.date || Util.todayISO(),
-            amount: Math.round((Number(updated.amount) || 0) * 100) / 100,
-            createdAt: (existing && existing.createdAt) || Date.now(),
-            source: "manual",
-            txnId: updated.id
-          };
-          allPaid[slot.month] = forMonth;
-          patch.billsPaid = allPaid;
-        }
-        const bkey = old.merchantKey || ImportEngine.normalizeMerchantKey(old.note || updated.note || "");
-        if (bkey) patch.billMap = { ...(s.billMap || {}), [bkey]: targetBill.id };
-      }
-    }
+    // this payment IS that bill, so writeTransactions ticks the bill for the
+    // date it pays, linked to this transaction so the balance counts it once,
+    // and teaches billMap so the next import matches it without asking. Moving
+    // it off again takes the tick with it.
     try {
-      await DataService.update(patch);
+      await writeTransactions(s, { edit: [change], learn: true }, extra);
       closeTxnEditor(id);
       render();
     } catch (err) { alert("COULDN'T SAVE; CHECK CONNECTION"); console.warn(err); }
   }
 
   async function deleteTxn(s, id) {
-    const old = findTxn(s, id);
-    if (!old) return;
-    const patch = {
-      transactions: (s.transactions||[]).filter(x => x.id !== id),
-      debts: applyDebtDelta(s.debts, old, null)
-    };
-    const ticks = BudgetEngine.billsPaidWithoutTxns(s, [id]);
-    if (ticks) patch.billsPaid = ticks;
+    if (!findTxn(s, id)) return;
     try {
-      await DataService.update(patch);
+      await writeTransactions(s, { remove: [id] });
       closeTxnEditor(id);
       render();
     } catch (err) { alert("COULDN'T DELETE; CHECK CONNECTION"); console.warn(err); }
@@ -7899,7 +8540,7 @@ const UI = (() => {
     }
     const isCouple = s.settings && s.settings.mode === "couple";
     const person = isCouple ? logForm.person : (s.settings.names[0] || "ME").toUpperCase();
-    const txn = withDebtApplied(s.debts, null, {
+    const txn = {
       id: Util.uuid(),
       // A scanned receipt carries the date printed on it; anything typed by hand
       // is today, as it always was.
@@ -7917,17 +8558,11 @@ const UI = (() => {
       // just after a balance was confirmed from one that was already in it.
       createdAt: Date.now(),
       source: "manual"
-    });
-    const patch = { transactions: DataService.appendTxns(txn), ...miscPatch };
-
-    // If logging against a debt, decrement its balance
-    if (categoryType === "debt") {
-      patch.debts = applyDebtDelta(s.debts, null, txn);
-    }
+    };
 
     if (!beginAppend("log")) return;
     try {
-      await DataService.update(patch);
+      await writeTransactions(s, { add: [txn] }, miscPatch);
       // Reset form
       logForm.amount = "";
       logForm.note = "";
@@ -7945,6 +8580,7 @@ const UI = (() => {
 
   /* ------------- DASHBOARD ------------- */
   function dashboardBodyHtml(s) {
+    const heldForCards = BudgetEngine.creditState(s).setAside;
     // Debt block
     const totalDebt = BudgetEngine.totalDebt(s);
     const mins = BudgetEngine.totalDebtMins(s);
@@ -8068,7 +8704,7 @@ const UI = (() => {
           <div class="section-label">→ CATEGORIES</div>
           <div class="sub-label" style="margin-top:12px;" data-learn="HOW FAR THROUGH THE MONTH YOU ARE. CATEGORY BARS ARE JUDGED AGAINST THIS, NOT JUST AGAINST YOUR BUDGET.">DAY ${dayInfo.day} OF ${dayInfo.daysInMonth} · ${dayInfo.pct}% THROUGH THE MONTH</div>
           <div class="cat-fund-bar">
-            <span class="sub-label">${Util.esc(Util.fmtMoney(BudgetEngine.totalReserved(s),0))} SET ASIDE AND UNSPENT</span>
+            <span class="sub-label">${Util.esc(Util.fmtMoney(BudgetEngine.totalUnspent(s),0))} SET ASIDE AND UNSPENT${heldForCards > 0 ? ` · ${Util.esc(Util.fmtMoney(heldForCards,0))} HELD TO PAY YOUR CARDS` : ""}</span>
             <button class="link" data-action="open-funding" data-learn="SET MONEY ASIDE INTO YOUR CATEGORIES. IT STOPS COUNTING AS SAFE TO SPEND, AND SPENDING IN THAT CATEGORY THEN COMES OUT OF WHAT YOU SET ASIDE.">SET ASIDE →</button>
           </div>
           <div style="margin-top:24px;">${catRows}${uncatRow}</div>
@@ -8422,7 +9058,7 @@ const UI = (() => {
             ${c.rec ? "" : `<div style="margin-top:-4px;"><button class="link" style="padding:0;min-height:auto;font-size:11px;letter-spacing:0.14em;" data-action="carry-waive" data-id="${Util.esc(c.id)}" data-learn="USE THIS WHEN THE BILL NEVER CAME, OR YOU NO LONGER OWE IT. NOTHING COMES OUT OF YOUR BALANCE.">× NOT OWED</button></div>`}
             ${c.rec ? "" : renderTickPrompt(s, c.id)}`;
     const carriedHtml = (carried.length || settled.length) ? `
-          <div style="margin-top:24px;" data-learn="BILLS AND TITHE FROM A MONTH THAT HAS CLOSED, STILL UNTICKED WHEN IT DID. THEY STAY OWED, AND STAY OUT OF SAFE TO SPEND, UNTIL YOU TICK THEM.">
+          <div style="margin-top:24px;" data-learn="BILLS, DEBT MINIMUMS AND TITHE FROM A MONTH THAT HAS CLOSED, STILL UNPAID WHEN IT DID. THEY STAY OWED, AND STAY OUT OF SAFE TO SPEND, UNTIL YOU TICK THEM.">
             <div class="sub-label ${carried.length ? "text-danger" : ""}">${carried.length
               ? `STILL OWED FROM BEFORE ${Util.esc(Util.fmtMonthLong(month))} · ${Util.esc(Util.fmtExact(BudgetEngine.carriedTotal(s)))}`
               : `SETTLED FROM BEFORE ${Util.esc(Util.fmtMonthLong(month))}`}</div>
@@ -8819,6 +9455,8 @@ const UI = (() => {
     // part paid, so the same row can have something to undo and more to pay.
     if (id.indexOf("undo|") === 0) {
       const [, month, key] = id.split("|");
+      // A missed minimum was paid by a real payment, so undoing it removes that.
+      if (month === "txn") return (s.transactions || []).some(t => t && t.id === key) ? { payment: key, paid: true } : null;
       return (all[month] || {})[key] ? { month, key, paid: true } : null;
     }
     const bar = id.indexOf("|");
@@ -8826,6 +9464,10 @@ const UI = (() => {
       const month = id.slice(0, bar), key = id.slice(bar + 1);
       const item = BudgetEngine.carriedItems(s).find(c => c.id === id);
       if (!item) return null;
+      if (item.kind === "debt") return {
+        month, key, paid: false, carried: true, asks: true, debtId: item.billId,
+        amount: item.amount, label: item.label, date: item.date, bill: null
+      };
       let free = key;
       for (let n = 1; (all[month] || {})[free] && all[month][free].paid; n++) free = key + ":" + n;
       return {
@@ -8901,6 +9543,15 @@ const UI = (() => {
     const target = tickTarget(s, id);
     delete billLinkPrompts[id];
     if (!target) { render(); return; }
+    if (target.payment || (target.debtId && answer && !answer.waived)) {
+      const change = target.payment ? { remove: [target.payment] }
+        : { add: [minimumPayment(s, target, answer)] };
+      try {
+        await writeTransactions(s, change);
+        render();
+      } catch (e) { alert("COULDN'T SAVE; CHECK CONNECTION"); console.warn(e); }
+      return;
+    }
     const all = { ...(s.billsPaid || {}) };
     const forMonth = { ...(all[target.month] || {}) };
     const patch = {};
@@ -8962,6 +9613,25 @@ const UI = (() => {
     } catch (e) { alert("COULDN'T SAVE; CHECK CONNECTION"); console.warn(e); }
   }
 
+  // The payment behind a tick on a minimum a closed month left. It belongs to
+  // the month it was made in, and says which month it was for.
+  function minimumPayment(s, target, answer) {
+    const anchor = BudgetEngine.latestAnchor(s);
+    const date = answer.date || Util.todayISO();
+    const month = date.slice(0, 7) < s.currentMonth ? date.slice(0, 7) : s.currentMonth;
+    const isCouple = s.settings && s.settings.mode === "couple";
+    const txn = {
+      id: Util.uuid(), date, month,
+      amount: Math.round((answer.amount != null ? answer.amount : target.amount) * 100) / 100,
+      categoryId: target.debtId, categoryType: "debt", note: "MINIMUM PAYMENT", paymentType: "cash",
+      person: isCouple ? "JOINT" : ((s.settings.names && s.settings.names[0]) || "ME").toUpperCase(),
+      cardId: null, tickPay: true, minFor: target.month, settledIn: s.currentMonth,
+      createdAt: Date.now(), source: "manual"
+    };
+    if (answer.already && anchor && anchor.id) txn.inBalance = anchor.id;
+    return txn;
+  }
+
   // Everything a closed month left, paid on the day it was due. A payment that
   // is already in the ledger is linked; one that only might be is asked about
   // instead of being counted twice.
@@ -8971,6 +9641,7 @@ const UI = (() => {
     const all = { ...(s.billsPaid || {}) };
     const anchor = BudgetEngine.latestAnchor(s);
     let wrote = false;
+    const add = [];
     items.forEach(c => {
       const now = { ...s, billsPaid: all };
       const target = tickTarget(now, c.id);
@@ -8990,6 +9661,7 @@ const UI = (() => {
         billLinkPrompts[c.id] = { mode: "date", date: target.date, label: target.label, amount: String(target.amount), error: "" };
         return;
       }
+      if (target.debtId) { add.push(minimumPayment(s, target, { date: target.date })); return; }
       all[target.month] = { ...(all[target.month] || {}), [target.key]: {
         paid: true, paidDate: found ? found.txn.date : target.date,
         amount: Math.round((found ? Number(found.txn.amount) || target.amount : target.amount) * 100) / 100,
@@ -8998,16 +9670,18 @@ const UI = (() => {
       wrote = true;
     });
     try {
-      if (wrote) await DataService.update({ billsPaid: all });
+      if (add.length) await writeTransactions(wrote ? { ...s, billsPaid: all } : s, { add }, wrote ? { billsPaid: all } : null);
+      else if (wrote) await DataService.update({ billsPaid: all });
       render();
     } catch (e) { alert("COULDN'T SAVE; CHECK CONNECTION"); console.warn(e); }
   }
 
   // Where a minimum stands this month, for the row on either tab. Every payment
-  // on the debt counts toward it, not only the one this tick wrote.
+  // on the debt counts toward it, not only the one this tick wrote, apart from
+  // what went on a minimum an earlier month had missed.
   function debtMinimumState(s, d) {
     const amount = Math.round(BudgetEngine.debtMinThisMonth(s, d) * 100) / 100;
-    const paid = Math.round(BudgetEngine.debtPaidIn(s, d.id, s.currentMonth) * 100) / 100;
+    const paid = BudgetEngine.debtPaidToward(s, d);
     const left = Math.round(BudgetEngine.debtMinStillDue(s, d, s.currentMonth) * 100) / 100;
     const covered = paid > 0 && left <= 0;
     return {
@@ -9019,6 +9693,7 @@ const UI = (() => {
   // Shared by the BILLS tab card rows and the DEBTS tab cards so one tick works
   // identically from either place.
   function bindCardMinEvents(s) {
+    bindSameDay(id => id.indexOf("min:") === 0 ? minPayPrompts[id.slice(4)] : debtPayForms[id.slice(4)]);
     root.querySelectorAll("[data-action=card-min-toggle]").forEach(el => {
       el.addEventListener("click", () => toggleDebtMinPaid(s, el.dataset.id));
     });
@@ -9051,7 +9726,11 @@ const UI = (() => {
       // Neither re-renders, so the open picker and any typing aren't disturbed.
       const onDate = e => {
         const f = minPayPrompts[el.dataset.id];
-        if (f) f.date = e.target.value;
+        if (!f) return;
+        f.date = e.target.value;
+        root.querySelectorAll("[data-same-day]").forEach(x => {
+          if (x.dataset.sameDay === "min:" + el.dataset.id) x.style.display = tickDateState(s, f.date).same ? "" : "none";
+        });
       };
       el.addEventListener("input", onDate);
       el.addEventListener("change", onDate);
@@ -9084,7 +9763,8 @@ const UI = (() => {
   function tickPayTxnFor(s, debtId) {
     return (s.transactions || []).find(t =>
       t && t.tickPay && t.categoryType === "debt" &&
-      t.categoryId === debtId && t.month === s.currentMonth) || null;
+      t.categoryId === debtId && t.month === s.currentMonth &&
+      (!t.minFor || t.minFor === s.currentMonth)) || null;
   }
 
   // Tick opens the confirm step; untick reverses immediately.
@@ -9098,14 +9778,10 @@ const UI = (() => {
       render();
       return;
     }
-    // Undo: drop the payment and let applyDebtDelta restore the balance, the
-    // same reversal the txn editor's delete path uses.
+    // Undo: drop the payment, and the balance goes back with it.
     delete minPayPrompts[debtId];
     try {
-      await DataService.update({
-        transactions: (s.transactions || []).filter(x => x.id !== existing.id),
-        debts: applyDebtDelta(s.debts, existing, null)
-      });
+      await writeTransactions(s, { remove: [existing.id] });
       render();
     } catch (e) { alert("COULDN'T SAVE; CHECK CONNECTION"); console.warn(e); }
   }
@@ -9126,9 +9802,10 @@ const UI = (() => {
       render();
       return;
     }
+    if (sameDayUnanswered(s, dateISO, f)) { f.error = SAME_DAY_ERROR; render(); return; }
     const minAmt = debtMinToPay(s, debt);
     const isCouple = s.settings && s.settings.mode === "couple";
-    const txn = withDebtApplied(s.debts, null, {
+    const txn = {
       id: Util.uuid(),
       date: dateISO,
       amount: amount,
@@ -9145,13 +9822,11 @@ const UI = (() => {
       cardId: null,
       tickPay: true,
       createdAt: Date.now(),
-      source: "manual"
-    });
+      source: "manual",
+      ...sameDayMark(s, dateISO, f)
+    };
     try {
-      await DataService.update({
-        transactions: DataService.appendTxns(txn),
-        debts: applyDebtDelta(s.debts, null, txn)
-      });
+      await writeTransactions(s, { add: [txn] });
       delete minPayPrompts[debtId];
       render();
     } catch (e) { f.error = "COULDN'T SAVE; CHECK CONNECTION"; render(); console.warn(e); }
@@ -9255,6 +9930,39 @@ const UI = (() => {
     });
   }
 
+  /* The same question for a payment on a debt, whose forms hold more than a date.
+     `f.already` is unset until it is answered, then true or false. Hidden rather
+     than absent when the date is another day, so changing the date can show it
+     without a render that would close the date picker. */
+  const SAME_DAY_ERROR = "SAY WHETHER IT HAD ALREADY LEFT WHEN YOU CONFIRMED YOUR BALANCE";
+  function sameDayHtml(s, date, f, id) {
+    const chip = (v, label, learn) => `<button class="chip ${f.already === v ? "active" : ""}" data-action="same-day" data-id="${Util.esc(id)}" data-v="${v ? "1" : ""}" data-learn="${learn}">${label}</button>`;
+    return `
+      <div class="field" data-same-day="${Util.esc(id)}" style="${tickDateState(s, date).same ? "" : "display:none;"}">
+        <label>HAD IT LEFT WHEN YOU CONFIRMED YOUR BALANCE THAT DAY?</label>
+        <div class="chips">
+          ${chip(true, "YES, ALREADY OUT", "THE BALANCE YOU CONFIRMED ALREADY HAD THIS PAYMENT TAKEN OUT, SO IT ISN'T TAKEN OUT AGAIN.")}
+          ${chip(false, "NO, IT LEFT AFTER", "THE PAYMENT WENT OUT AFTER YOU CONFIRMED THE BALANCE, SO IT COMES OFF IT NOW.")}
+        </div>
+      </div>`;
+  }
+  function sameDayUnanswered(s, date, f) { return tickDateState(s, date).same && f.already == null; }
+  function sameDayMark(s, date, f) {
+    const a = BudgetEngine.latestAnchor(s);
+    return f.already && a && a.id && tickDateState(s, date).same ? { inBalance: a.id } : {};
+  }
+  function bindSameDay(formOf) {
+    root.querySelectorAll("[data-action=same-day]").forEach(el => {
+      el.addEventListener("click", () => {
+        const f = formOf(el.dataset.id);
+        if (!f) return;
+        f.already = el.dataset.v === "1";
+        f.error = "";
+        render();
+      });
+    });
+  }
+
   // The confirm step for a debt's minimum. Rendered as a sibling of the row that
   // opened it, from either tab, so both places get the identical prompt.
   function renderMinPayPrompt(s, debt) {
@@ -9267,7 +9975,8 @@ const UI = (() => {
     // bank will report is what stops the same payment landing twice.
     const dateField = `
       <div class="field"><label>DATE PAID</label><input type="date" data-action="min-pay-date" data-id="${id}" value="${Util.esc(f.date || "")}"></div>
-      <div class="meta">USE THE DATE IT LEFT YOUR ACCOUNT, SO AN IMPORTED STATEMENT RECOGNISES IT AS THE SAME PAYMENT.</div>`;
+      <div class="meta">USE THE DATE IT LEFT YOUR ACCOUNT, SO AN IMPORTED STATEMENT RECOGNISES IT AS THE SAME PAYMENT.</div>
+      ${sameDayHtml(s, f.date, f, "min:" + debt.id)}`;
     if (f.mode === "custom") {
       return `
         <div class="inline-form">
@@ -9397,7 +10106,8 @@ const UI = (() => {
             ? `<div class="debt-meta text-success" data-learn="THIS ONE IS DONE. REMOVING IT TAKES IT OFF THE LIST AND OUT OF EVERY PROJECTION; NOTHING ELSE IN YOUR BUDGET MOVES, BECAUSE A CLEARED BALANCE WAS ALREADY COUNTING FOR NOTHING. THE PAYMENTS YOU LOGGED AGAINST IT STAY IN YOUR HISTORY.">PAID OFF · ${Util.esc(Util.fmtMoney(orig, 0))} CLEARED</div>`
             : `<div class="debt-meta">${paidPct.toFixed(0)}% PAID · PAYOFF: ${Util.esc(payoff)}</div>`}
           <div class="debt-meta">MIN: ${Util.esc(Util.fmtMoney(Number(d.minimumPayment)||0,0))}/MO · RATE: ${(Number(d.interestRate)||0).toFixed(1)}%</div>
-          ${linkedCard ? `<div class="debt-meta" data-learn="THIS DEBT IS LINKED TO A CREDIT CARD YOU SET UP IN SETTINGS. LINKING IS INFORMATIONAL; BALANCES STAY INDEPENDENT.">LINKED CARD: ${Util.esc(linkedCard.label)}</div>` : ""}
+          ${linkedCard ? `<div class="debt-meta" data-learn="THIS DEBT IS LINKED TO A CREDIT CARD YOU SET UP IN SETTINGS. PURCHASES YOU LOG ON THE CARD ARE ADDED TO THIS BALANCE, AND PAYMENTS YOU LOG HERE COME OFF IT.">LINKED CARD: ${Util.esc(linkedCard.label)}</div>${d.balanceSetOn ? "" : `
+          <div class="debt-meta" data-learn="THIS BALANCE WAS ENTERED BEFORE CLEAR STARTED ADDING CARD PURCHASES TO IT, SO OLDER PURCHASES MAY BE MISSING. TAP EDIT, TYPE WHAT YOUR CARD SHOWS TODAY AND SAVE. ONCE IS ENOUGH.">CHECK THIS BALANCE: EDIT IT AND TYPE WHAT YOUR CARD SHOWS TODAY</div>`}` : ""}
           ${minRowHtml}
           ${bal <= 0
             ? `<button class="link" data-action="delete-item" data-kind="debt" data-id="${Util.esc(d.id)}" style="margin-top:8px;">× REMOVE ${DebtEngine.isRevolving(d) ? "CARD" : "LOAN"}</button>`
@@ -9657,8 +10367,8 @@ const UI = (() => {
 
   // Inline LOG PAYMENT form rendered underneath a debt card. Mirrors the log
   // form's field structure so the containment CSS applies. On save, writes a
-  // manual transaction (categoryType "debt", categoryId = debt.id) and lets
-  // applyDebtDelta reconcile the debt's balance in the same patch.
+  // manual transaction (categoryType "debt", categoryId = debt.id), which takes
+  // the debt's balance down in the same write.
   // Debt payments are debit-only. The DEBIT/CREDIT pair this form used to carry
   // mirrored the purchase log, but funding a debt payment with credit isn't a
   // thing you can generally do — card issuers don't accept cards for card
@@ -9688,6 +10398,7 @@ const UI = (() => {
         ${personChips}
         <div class="field"><label>NOTE</label><input data-action="debt-pay-input" data-id="${Util.esc(d.id)}" data-field="note" value="${Util.esc(f.note)}" maxlength="60" placeholder="NOTE (OPTIONAL)"></div>
         <div class="meta">COUNTS TOWARD THIS MONTH'S MINIMUM, AND CLEARS ANY LOGGED SPENDING ON A LINKED CARD FIRST.</div>
+        ${sameDayHtml(s, Util.todayISO(), f, "pay:" + d.id)}
         ${f.error ? `<div class="text-danger meta">${Util.esc(f.error)}</div>` : ""}
         <div class="row-actions">
           <button class="cta ghost" data-action="debt-pay-cancel" data-id="${Util.esc(d.id)}">× CANCEL</button>
@@ -9707,7 +10418,8 @@ const UI = (() => {
     const isCouple = s.settings && s.settings.mode === "couple";
     const person = isCouple ? (f.person || "JOINT") : ((s.settings.names && s.settings.names[0]) || "ME").toUpperCase();
     const dateISO = Util.todayISO();
-    const txn = withDebtApplied(s.debts, null, {
+    if (sameDayUnanswered(s, dateISO, f)) { f.error = SAME_DAY_ERROR; render(); return; }
+    const txn = {
       id: Util.uuid(),
       date: dateISO,
       amount: Math.round(amount * 100) / 100,
@@ -9720,16 +10432,11 @@ const UI = (() => {
       month: dateISO.slice(0, 7),
       cardId: null,
       createdAt: Date.now(),
-      source: "manual"
-    });
-    // Reuse applyDebtDelta so the debt-balance reconciliation logic is shared
-    // with the txn editor's save path — one source of truth for consistency.
-    const patch = {
-      transactions: DataService.appendTxns(txn),
-      debts: applyDebtDelta(s.debts, null, txn)
+      source: "manual",
+      ...sameDayMark(s, dateISO, f)
     };
     try {
-      await DataService.update(patch);
+      await writeTransactions(s, { add: [txn] });
       delete debtPayForms[debtId];
       render();
     } catch (err) { f.error = "COULDN'T SAVE; CHECK CONNECTION"; render(); console.warn(err); }
@@ -9763,6 +10470,10 @@ const UI = (() => {
       </div>`;
   }
 
+  // Marks a debt's balance as right as of this moment. See applyChanges.
+  function typedBalance(amount) {
+    return { balanceSet: Number(amount) || 0, balanceSetOn: Util.todayISO(), balanceSetAt: Date.now() };
+  }
   async function saveNewDebt(s) {
     formErrors.add_debt = "";
     const f = addForms.debt || {};
@@ -9785,6 +10496,7 @@ const UI = (() => {
       label: label.toUpperCase(),
       balance: balance,
       originalBalance: balance,
+      ...typedBalance(balance),
       minimumPayment: min,
       interestRate: rate,
       dueDateOfMonth: parseInt(f.dueDateOfMonth, 10) || null,
@@ -10125,6 +10837,7 @@ const UI = (() => {
           <div class="meta">THE AMOUNT ABOVE IS WHAT ${kind === "income" ? "LANDS" : "GOES OUT"} EACH TIME, NOT PER MONTH.</div>
         ` : ""}
         ${isDebt ? `
+          <div class="meta" data-learn="A BALANCE YOU TYPE IS TAKEN AS WHAT THE LENDER SAYS TODAY. LOGGED PAYMENTS BRING IT DOWN FROM THERE, AND PURCHASES ON A LINKED CARD PUT IT UP.">USE THE BALANCE YOUR LENDER SHOWS TODAY.</div>
           <div class="field"><label>MIN PAYMENT</label><input data-edit-field="minimumPayment" value="${Util.esc(item.minimumPayment==null?'':item.minimumPayment)}" inputmode="decimal"></div>
           <div class="field"><label>INTEREST %</label><input data-edit-field="interestRate" value="${Util.esc(item.interestRate==null?'':item.interestRate)}" inputmode="decimal"></div>
           <div class="field"><label>DUE DAY</label><input data-edit-field="dueDateOfMonth" value="${Util.esc(item.dueDateOfMonth==null?'':item.dueDateOfMonth)}" inputmode="numeric" placeholder="-"></div>
@@ -10781,7 +11494,7 @@ const UI = (() => {
     (s.bills || []).forEach(b => {
       B.billOccurrences(s, b, month).forEach(o => {
         dueCount++; dueAmount += o.amount;
-        if (o.paid) { paidCount++; paidAmount += o.amount; }
+        if (o.paid) { paidCount++; paidAmount += o.rec && o.rec.amount != null ? B.num(o.rec.amount) : o.amount; }
       });
     });
     f.billsDue = dueCount;
@@ -11491,6 +12204,9 @@ const UI = (() => {
   }
 
   function bindEditFormEvents(s) {
+    root.querySelectorAll('[data-edit-field="balance"]').forEach(el => {
+      el.addEventListener("input", () => { el.dataset.typed = "1"; });
+    });
     root.querySelectorAll("[data-action=cancel-edit]").forEach(el => {
       el.addEventListener("click", () => {
         editStates[el.dataset.kind + "_" + el.dataset.id] = false;
@@ -11596,8 +12312,13 @@ const UI = (() => {
       const arr = (s.debts||[]).map(d => {
         if (d.id !== id) return d;
         const newBal = Util.parseMoney(values.balance);
+        // Typed in, even if it came to the same figure: that is the lender's
+        // word as of now, and only what happens after it moves the balance.
+        const box = form.querySelector('[data-edit-field="balance"]');
+        const typed = isFinite(newBal) && (newBal !== Number(d.balance) || (box && box.dataset.typed === "1"));
         return {
           ...d,
+          ...(typed ? typedBalance(newBal) : {}),
           label: (values.label||d.label).toUpperCase(),
           balance: isFinite(newBal) ? newBal : d.balance,
           originalBalance: Number(d.originalBalance) || (isFinite(newBal) ? newBal : d.balance),
@@ -11737,9 +12458,13 @@ const UI = (() => {
 
   function onCsvFilePicked(s, file) {
     if (!file) return;
+    // Which of the two this is for. The reset below clears it, and a statement
+    // uploaded to build a budget opened as an ordinary import instead.
+    const wizard = importFlow.wizard;
     const reader = new FileReader();
     reader.onload = () => {
       resetImportFlow();
+      importFlow.wizard = wizard;
       importFlow.open = true;
       importFlow.kind = "csv";
       importFlow.fileName = file.name || "IMPORT.CSV";
@@ -11759,6 +12484,7 @@ const UI = (() => {
     };
     reader.onerror = () => {
       resetImportFlow();
+      importFlow.wizard = wizard;
       importFlow.open = true;
       importFlow.stage = "error";
       importFlow.error = "COULDN'T READ FILE";
@@ -12112,6 +12838,7 @@ const UI = (() => {
       });
       res.income.forEach((x, i) => { x.id = "wi" + i; });
       res.bills.forEach((x, i) => { x.id = "wb" + i; });
+      res.paymentType = (profile && profile.paymentType) || "cash";
       importFlow.wizardResult = res;
       importFlow.wizardPicks = {};
       importFlow.wizardEdits = {};
@@ -12120,17 +12847,19 @@ const UI = (() => {
       render();
       return;
     }
-    // Each stored purchase answers for one row; see takeExactDupe.
-    const existing = (s.transactions || []).slice();
     const mmap = s.merchantMap || {};
     const rows = [];
     const repeats = ImportEngine.repeatedRows(items, importFlow.kind);
+    // With negativeIsPurchase: negative = purchase, positive = deposit.
+    // Without: positive = purchase, negative = deposit/refund.
+    const depositOf = it => ((Number(it.amount) || 0) < 0) !== !!profile.negativeIsPurchase;
+    // Decided for the whole import at once; see ImportEngine.matchStored.
+    const stored = ImportEngine.matchStored(items.map((it, i) => repeats[i] || depositOf(it) ? null : {
+      date: it.date, amount: Math.abs(Number(it.amount) || 0), description: ImportEngine.cleanDescription(it.description)
+    }), s.transactions || []);
     for (const [at, it] of items.entries()) {
       const signed = Number(it.amount) || 0;
-      const isNeg = signed < 0;
-      // With negativeIsPurchase: negative = purchase, positive = deposit.
-      // Without: positive = purchase, negative = deposit/refund.
-      const isDeposit = profile.negativeIsPurchase ? !isNeg : isNeg;
+      const isDeposit = depositOf(it);
       const absAmt = Math.abs(signed);
       // Strip bank-noise prefixes BEFORE merchant-key extraction so mappings key
       // off the real merchant name, not "POS PURCH - HEB" vs "HEB".
@@ -12144,7 +12873,6 @@ const UI = (() => {
         const inBills = (s.bills || []).some(b => b.id === mappedCat);
         categoryType = inSpending ? "spending" : (inBills ? "bill" : "spending");
       }
-      const cand = { date: it.date, amount: absAmt, description: cleanedDesc };
       let skipped = false, skipReason = "";
       if (repeats[at]) {
         skipped = true;
@@ -12177,17 +12905,10 @@ const UI = (() => {
           }
         }
       }
-      if (!skipped && ImportEngine.takeExactDupe(cand, existing)) {
+      if (!skipped && stored[at]) {
+        const near = stored[at].near;
         skipped = true;
-        skipReason = "ALREADY LOGGED";
-      }
-      if (!skipped) {
-        const fuzz = ImportEngine.findFuzzyMatch(cand, existing);
-        if (fuzz) {
-          skipped = true;
-          const label = (fuzz.note || "MATCH").toUpperCase();
-          skipReason = `MATCHES: ${label} · ${Util.fmtDateShort(fuzz.date)}`;
-        }
+        skipReason = near ? `MATCHES: ${(near.note || "MATCH").toUpperCase()} · ${Util.fmtDateShort(near.date)}` : "ALREADY LOGGED";
       }
       // Bill matching runs only on rows that will actually become transactions.
       let billMatch = null;
@@ -12482,18 +13203,19 @@ const UI = (() => {
       const m = r.incomeMatch;
       if (!m) continue;
       if (!(m.tier === "exact" || m.answer === "yes")) continue;
-      const monthYM = String(r.date || "").slice(0, 7) || s.currentMonth;
       // One clear per pay day, counting both what's already stored and what
-      // this same import is about to write.
+      // this same import is about to write. The pay day decides the month: a
+      // paycheck for the 1st that arrives on the 31st is the 1st's.
       const src = (s.income || []).find(x => x && x.id === m.incomeId) || { id: m.incomeId };
-      if (BudgetEngine.paycheckLogged(src, r.date, existingLog.concat(newIncome))) continue;
+      const slot = BudgetEngine.paycheckSlot(s, src, r.date, existingLog.concat(newIncome));
+      if (!slot) continue;
       const entry = {
         id: Util.uuid(),
         incomeId: m.incomeId,
         label: m.label,
         amount: Math.round((Number(r.amount) || 0) * 100) / 100,
         date: r.date,
-        month: monthYM,
+        month: slot.month || s.currentMonth,
         person: r.person,
         note: "",
         tithe: true,
@@ -12501,8 +13223,7 @@ const UI = (() => {
         source: "import"
       };
       if (r.merchantKey) entry.merchantKey = r.merchantKey;
-      const slot = BudgetEngine.landingIndexFor(s, src, r.date, existingLog.concat(newIncome));
-      if (slot !== undefined) entry.landingIndex = slot;
+      if (slot.landingIndex !== undefined) entry.landingIndex = slot.landingIndex;
       // Two-tier dupe check against the income log itself.
       if (incomeLogDupe(entry, existingLog.concat(newIncome))) continue;
       newIncome.push(entry);
@@ -12524,33 +13245,23 @@ const UI = (() => {
       }
     }
 
-    // Third pass: confirmed bill matches mark that bill paid for the row's month.
-    const billsPaidPatch = { ...(s.billsPaid || {}) };
-    let billsPaidCount = 0;
+    // Third pass: which bill each row pays. The ticks themselves are written by
+    // writeTransactions, linked to the transaction written for the same row,
+    // which is what keeps the balance from subtracting the payment twice.
+    const billFor = {};
+    const noTick = new Set();
     for (const r of flow.reviewRows) {
       if (r.skipped) continue;
+      const id = keptAs[r.id] || r.id;
       const m = r.billMatch;
-      if (!m) continue;
-      if (!(m.tier === "exact" || m.answer === "yes")) continue;
-      const txnId = keptAs[r.id] || r.id;
-      const slot = BudgetEngine.billSlotForPayment({ ...s, billsPaid: billsPaidPatch }, m.billId, r.date, txnId);
-      if (!slot) continue;
-      const forMonth = { ...(billsPaidPatch[slot.month] || {}) };
-      forMonth[slot.key] = {
-        paid: true,
-        paidDate: r.date,
-        amount: Math.round((Number(r.amount) || 0) * 100) / 100,
-        createdAt: Date.now(),
-        source: "import",
-        // Points at the transaction written for this same row, which is what
-        // keeps the balance from subtracting this payment twice.
-        txnId: txnId
-      };
-      billsPaidPatch[slot.month] = forMonth;
-      billsPaidCount++;
+      if (m && (m.tier === "exact" || m.answer === "yes")) billFor[id] = m.billId;
+      else if (r.billRejected) noTick.add(id);
     }
+    const edit = Object.keys(settled).map(id => ({
+      id, date: settled[id].date, amount: settled[id].amount, month: settled[id].month, pending: undefined
+    }));
 
-    if (!newTxns.length && !newIncome.length && !billsPaidCount &&
+    if (!newTxns.length && !newIncome.length && !edit.length &&
         !Object.keys(incomeMapUpdates).length && !Object.keys(billMapUpdates).length) {
       importFlow.error = "NO TRANSACTIONS TO IMPORT";
       render();
@@ -12558,23 +13269,7 @@ const UI = (() => {
     }
     // Everything goes out in ONE patch.
     const patch = {};
-    const settledIds = Object.keys(settled);
-    if (settledIds.length) {
-      // Settling rewrites existing rows, so the whole list goes out rather
-      // than an append. New rows are concatenated here for the same reason.
-      const merged = (s.transactions || []).map(t => {
-        const up = t && settled[t.id];
-        if (!up) return t;
-        const next = { ...t, date: up.date, amount: up.amount, month: up.month };
-        delete next.pending;
-        return next;
-      });
-      patch.transactions = merged.concat(newTxns);
-    } else if (newTxns.length) {
-      patch.transactions = DataService.appendTxns(newTxns);
-    }
     if (newIncome.length) patch.incomeLog = DataService.appendTxns(newIncome);
-    if (billsPaidCount) patch.billsPaid = billsPaidPatch;
     if (Object.keys(mapUpdates).length) {
       patch.merchantMap = { ...(s.merchantMap || {}), ...mapUpdates };
     }
@@ -12585,7 +13280,10 @@ const UI = (() => {
       patch.billMap = { ...(s.billMap || {}), ...billMapUpdates };
     }
     try {
-      await DataService.update(patch);
+      let billsPaidCount = 0;
+      if (newTxns.length || edit.length) {
+        billsPaidCount = (await writeTransactions(s, { add: newTxns, edit, bills: billFor, noTick }, patch)).ticked;
+      } else await DataService.update(patch);
       // Compute how many of the imported rows landed outside the current month
       // so the LOG screen can flag it. Off-month rows are valid but won't
       // show in THIS MONTH — this was invisible in V8, hence the notice.
@@ -12680,7 +13378,7 @@ const UI = (() => {
           <button class="txn-check ${importFlow.wizardTidy ? "checked" : ""}" data-action="wizard-tidy" aria-label="TIDY" data-learn="OPTIONAL. DELETES ONLY THE PLACEHOLDER INCOME AND BILL ENTRIES THAT ARE STILL AT $0 AND THAT THIS WIZARD DIDN'T FILL IN. ANYTHING WITH AN AMOUNT IS KEPT."></button>
         </div>` : ""}
       ${importFlow.error ? `<div class="text-danger meta" style="margin-top:16px;">${Util.esc(importFlow.error)}</div>` : ""}
-      <button class="cta big" style="margin-top:24px;" data-action="wizard-confirm" data-learn="SAVE THE TICKED ITEMS INTO YOUR BUDGET. EXISTING ITEMS WITH THE SAME NAME ARE UPDATED RATHER THAN DUPLICATED; YOUR LOGGED TRANSACTIONS ARE NEVER TOUCHED.">→ ADD ${nInc + nBil} ITEM${nInc + nBil === 1 ? "" : "S"} TO MY BUDGET</button>`;
+      <button class="cta big" style="margin-top:24px;" data-action="wizard-confirm" data-learn="SAVE THE TICKED ITEMS INTO YOUR BUDGET. EXISTING ITEMS WITH THE SAME NAME ARE UPDATED RATHER THAN DUPLICATED. ANYTHING THE STATEMENT SHOWS AS PAID OR RECEIVED THIS MONTH IS LOGGED AND TICKED FOR YOU.">→ ADD ${nInc + nBil} ITEM${nInc + nBil === 1 ? "" : "S"} TO MY BUDGET</button>`;
   }
 
   // Merge, never clobber: a proposal whose name matches an existing entry
@@ -12711,6 +13409,8 @@ const UI = (() => {
       return (p.label + " · DAY " + d).slice(0, 60);
     };
     let added = 0, updated = 0;
+    // What each item was worked out from, for settleFromStatement below.
+    const found = { income: [], bills: [] };
     // How often it lands, on top of the amount and day. "Monthly" is only what
     // is left when no other pattern fits, so it never overrules a cadence
     // somebody chose.
@@ -12733,10 +13433,11 @@ const UI = (() => {
       const amt = Math.round(valOf(p, "amount") * 100) / 100;
       const day = Math.min(28, Math.max(1, Math.round(valOf(p, "dueDateOfMonth")) || 1));
       const hit = income.find(i => !usedIncome.has(i.id) && fuzzyLabelMatch(i.label, p.label));
-      if (hit) { usedIncome.add(hit.id); update("income", income, hit, p, amt, day); }
+      if (hit) { usedIncome.add(hit.id); found.income.push({ id: hit.id, rows: p.rows }); update("income", income, hit, p, amt, day); }
       else {
         const nid = Util.uuid();
         usedIncome.add(nid);
+        found.income.push({ id: nid, rows: p.rows });
         income.push(withCadence("income", { id: nid, label: labelFor(p, r.income), amount: amt, dueDateOfMonth: day }, p, false));
         added++;
       }
@@ -12745,10 +13446,11 @@ const UI = (() => {
       const amt = Math.round(valOf(p, "amount") * 100) / 100;
       const day = Math.min(28, Math.max(1, Math.round(valOf(p, "dueDateOfMonth")) || 1));
       const hit = bills.find(b => !usedBills.has(b.id) && fuzzyLabelMatch(b.label, p.label));
-      if (hit) { usedBills.add(hit.id); update("bill", bills, hit, p, amt, day); }
+      if (hit) { usedBills.add(hit.id); found.bills.push({ id: hit.id, rows: p.rows }); update("bill", bills, hit, p, amt, day); }
       else {
         const nid = Util.uuid();
         usedBills.add(nid);
+        found.bills.push({ id: nid, rows: p.rows });
         bills.push(withCadence("bill", { id: nid, label: labelFor(p, r.bills), amount: amt, dueDateOfMonth: day, category: "bill" }, p, false));
         added++;
       }
@@ -12768,6 +13470,13 @@ const UI = (() => {
       ["incomeLog", "incomeLandingEdits", "billsPaid", "billAmounts", "billOccEdits"].forEach(k => {
         if (moved[k] !== s[k]) patch[k] = moved[k];
       });
+      // Bills this month's statement shows as already paid go in as paid, and
+      // paychecks it shows as arrived go in as received.
+      const isCouple = s.settings && s.settings.mode === "couple";
+      Object.assign(patch, BudgetEngine.settleFromStatement({ ...s, ...patch }, found, {
+        paymentType: r.paymentType || "cash",
+        person: isCouple ? "JOINT" : ((s.settings && s.settings.names && s.settings.names[0]) || "ME").toUpperCase()
+      }));
       await DataService.update(patch);
       resetImportFlow();
       importMenuOpen = false;
