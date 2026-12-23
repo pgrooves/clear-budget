@@ -951,7 +951,7 @@
 
 // Build version. Surfaced in Settings > HOUSEHOLD so a stale cache is diagnosable.
 // Bump every round.
-const APP_VERSION = "V60";
+const APP_VERSION = "V61";
 
 /* ============================================================
    FIREBASE INIT
@@ -1074,6 +1074,20 @@ const Util = (() => {
     const now = new Date(todayISO() + "T00:00:00");
     return Math.max(0, Math.round((now - then) / 86400000));
   }
+  /* The one reading of a money amount somebody typed. parseFloat stops at the
+     first character it doesn't know, so "1,200" came back as 1 and "$1,800" as
+     nothing at all, and both were saved without a word.
+
+     Commas are thousands separators, except a single trailing one with one or
+     two digits after it: that is the decimal key on a phone set to a region
+     that uses commas, and "12,50" has to be 12.50 rather than 1250. Returns
+     NaN when there is no number in it, so callers can still refuse it. */
+  function parseMoney(v) {
+    const t = String(v == null ? "" : v).replace(/\u2212/g, "-").replace(/[^0-9.,\-]/g, "");
+    const run = (t.match(/^-?[0-9.,]*/) || [""])[0];
+    if (/^-?[0-9.]*,[0-9]{1,2}$/.test(run)) return parseFloat(run.replace(/\./g, "").replace(",", "."));
+    return parseFloat(run.replace(/,/g, ""));
+  }
   function uuid() {
     return "id-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 9);
   }
@@ -1085,7 +1099,7 @@ const Util = (() => {
     if (s.length === 10) return s.slice(0, 5) + "-" + s.slice(5);
     return s;
   }
-  return { esc, fmtMoney, fmtMonthShort, fmtMonthLong, fmtDateShort, todayISO, currentMonthYM, nextMonthYM, prevMonthYM, daysSince, uuid, fmtCode };
+  return { esc, fmtMoney, fmtMonthShort, fmtMonthLong, fmtDateShort, todayISO, currentMonthYM, nextMonthYM, prevMonthYM, daysSince, parseMoney, uuid, fmtCode };
 })();
 
 /* ============================================================
@@ -1574,6 +1588,69 @@ const BudgetEngine = (() => {
     const occ = billOccurrences(s, bill, ym).find(o => o.key === raw);
     return occ ? { bill, occ } : null;
   }
+  /* billsPaid with every tick that points at one of these transactions taken
+     off. A linked tick takes nothing off the balance itself, because its
+     transaction does that; delete the transaction and leave the tick, and the
+     bill is paid by nobody and Safe To Spend rises by the whole of it. Returns
+     null when nothing pointed at them, so there is nothing to write. */
+  function billsPaidWithoutTxns(s, txnIds) {
+    const gone = new Set(txnIds || []);
+    const all = { ...(s.billsPaid || {}) };
+    let changed = false;
+    Object.keys(all).forEach(month => {
+      const forMonth = { ...(all[month] || {}) };
+      const before = Object.keys(forMonth).length;
+      Object.keys(forMonth).forEach(key => {
+        const rec = forMonth[key];
+        if (rec && rec.txnId && gone.has(rec.txnId)) delete forMonth[key];
+      });
+      if (Object.keys(forMonth).length === before) return;
+      all[month] = forMonth;
+      changed = true;
+    });
+    return changed ? all : null;
+  }
+
+  /* ---------- WHICH ONE WAS THIS ----------
+     A statement can hold two paychecks from one source, or four payments of one
+     weekly bill. Import used to allow one of each per month and quietly drop
+     the rest. Telling a second payment from the first one seen twice comes down
+     to the date: inside half a cycle it is the same one, outside it is another.
+     Anything monthly or rarer stays at one a month. */
+  function halfCycle(freq) {
+    return freq.everyDays > 0 ? Math.floor(freq.everyDays / 2) : 0;
+  }
+  function daysApart(a, b) {
+    const t = iso => Date.parse(String(iso || "") + "T00:00:00Z");
+    const n = Math.abs(t(a) - t(b)) / 86400000;
+    return isFinite(n) ? n : Infinity;
+  }
+  // Is a deposit on this date already in the income log for this source?
+  function paycheckLogged(inc, dateISO, log) {
+    const half = halfCycle(incomeFrequency(inc));
+    const month = String(dateISO || "").slice(0, 7);
+    return (log || []).some(e => e && inc && e.incomeId === inc.id &&
+      (half ? daysApart(e.date, dateISO) <= half : e.month === month));
+  }
+  // The billsPaid key an imported payment should tick, or null when it is
+  // already accounted for. Nearest unpaid date wins.
+  function billKeyForPayment(s, billId, dateISO, txnId) {
+    const month = String(dateISO || "").slice(0, 7);
+    const paid = (s.billsPaid || {})[month] || {};
+    const taken = Object.keys(paid).some(k => paid[k] && paid[k].paid && txnId && paid[k].txnId === txnId);
+    if (taken) return null;
+    const bill = (s.bills || []).find(b => b && b.id === billId);
+    const occs = bill ? billOccurrences(s, bill, month) : [];
+    // Tithe is not a stored bill, and a once-a-month bill has one slot.
+    if (occs.length < 2) return paid[billId] && paid[billId].paid ? null : billId;
+    // Ticked by hand with no transaction behind it: this is that same payment
+    // turning up on the statement, not another one.
+    const half = halfCycle(billFrequency(bill));
+    if (occs.some(o => o.paid && !o.rec.txnId && daysApart(o.rec.paidDate, dateISO) <= half)) return null;
+    const open = occs.filter(o => !o.paid)
+      .sort((a, b) => daysApart(a.date, dateISO) - daysApart(b.date, dateISO) || a.index - b.index);
+    return open.length ? open[0].key : null;
+  }
   /* Turn one typed figure into this month's amount for every date the item
      lands on, as a patch to merge into whatever else is being saved.
 
@@ -1639,7 +1716,14 @@ const BudgetEngine = (() => {
   // money every month forever, took it off the budget surplus, and put a dated
   // outflow in the walk for a card that had already been paid off.
   function totalDebtMins(s) {
-    return (s.debts || []).reduce((a, d) => a + (num(d.balance) > 0 ? num(d.minimumPayment) : 0), 0);
+    return (s.debts || []).reduce((a, d) => a + (num(d.balance) > 0 ? debtMinThisMonth(s, d) : 0), 0);
+  }
+  // What this month's minimum really comes to: the recorded figure, or whatever
+  // was left on the debt if that is less. A $200 minimum on a debt with $40 to
+  // go asks for $40. Payments already ticked have come off the balance, so they
+  // are added back to see what the month started with.
+  function debtMinThisMonth(s, d) {
+    return Math.min(num(d.minimumPayment), Math.max(0, num(d.balance)) + debtPaidIn(s, d.id, s.currentMonth));
   }
   // What has actually been paid against a debt in a month, from the ticks that
   // wrote a real transaction. Ticking asks how much was paid rather than
@@ -1651,10 +1735,10 @@ const BudgetEngine = (() => {
     ), 0);
   }
   // What a debt still asks for this month: its minimum less whatever has
-  // already gone out against it, never below zero.
+  // already gone out against it, never below zero and never more than is left.
   function debtMinStillDue(s, d, ym) {
     if (num(d.balance) <= 0) return 0;
-    return Math.max(0, num(d.minimumPayment) - debtPaidIn(s, d.id, ym));
+    return Math.min(num(d.balance), Math.max(0, num(d.minimumPayment) - debtPaidIn(s, d.id, ym)));
   }
   function totalUnpaidCredit(s) {
     const m = s.currentMonth;
@@ -1987,6 +2071,12 @@ const BudgetEngine = (() => {
       months.push(ym);
     }
 
+    // What each debt still has on it as the walk pays it down, so the last
+    // payment is only for what remains and a debt that finishes this month is
+    // not charged again next month.
+    const debtLeft = {};
+    (s.debts || []).forEach(d => { debtLeft[d.id] = num(d.balance); });
+
     months.forEach(ym => {
       // One event per unpaid occurrence, at that occurrence's own date and its
       // own amount — a bill that lands weekly hits the walk weekly, and a
@@ -2001,8 +2091,9 @@ const BudgetEngine = (() => {
       // Whatever a tick already paid is spent, not pending; what is left of the
       // minimum still falls due on its day. A cleared debt asks for nothing.
       (s.debts || []).forEach(d => {
-        const still = debtMinStillDue(s, d, ym);
+        const still = Math.min(debtMinStillDue(s, d, ym), debtLeft[d.id]);
         if (still <= 0) return;
+        debtLeft[d.id] -= still;
         out(isoOf(ym, d.dueDateOfMonth), -still, d.label, "debt");
       });
 
@@ -2596,7 +2687,10 @@ const BudgetEngine = (() => {
      Never the budget surplus. Paying yourself a forecast out of money you have
      not committed is exactly how the old date got years ahead of the truth. */
   function debtPace(s) {
-    const mins = totalDebtMins(s);
+    // The recorded minimums, not capped at the balance: the projection caps each
+    // one itself and hands on the full figure when a debt clears, so taking the
+    // capped total off here would count the difference twice.
+    const mins = (s.debts || []).reduce((a, d) => a + (num(d.balance) > 0 ? num(d.minimumPayment) : 0), 0);
     const seen = observedDebtPace(s);
     if (!seen) return { basis: "minimums", perMonth: mins, extra: 0, mins };
     // Below the minimums usually means a month was missed or a payment never
@@ -2837,7 +2931,8 @@ const BudgetEngine = (() => {
     titheLandings, titheLandingRecord, tithePaidIn,
     INCOME_FREQUENCIES, incomeFrequency, incomeMonthlyAmount, incomeByDate, incomeLandings,
     landingsForMonth, incomeLandingKey, landingForKey,
-    billsSubtotal, totalBills, totalDebtMins, monthAmountPatch,
+    billsSubtotal, totalBills, totalDebtMins, debtMinThisMonth, monthAmountPatch,
+    billsPaidWithoutTxns, paycheckLogged, billKeyForPayment,
     BILL_FREQUENCIES, billFrequency, billOccurrences, billOccurrenceKey, billOccurrenceFor,
     totalUnpaidCredit, safeToSpend, tightestPoint, spendingBudgetedTotal, totalBudgeted, extraForDebt,
     debtPaymentsByMonth, observedDebtPace, debtPace,
@@ -3022,7 +3117,7 @@ const DebtEngine = (() => {
     // whole minimum as principal coming off a balance that was already zero.
     return (debtsInput || []).filter(d => (Number(d.balance) || 0) > 0).map(d => {
       const balance = Number(d.balance) || 0;
-      const min = Number(d.minimumPayment) || 0;
+      const min = Math.min(Number(d.minimumPayment) || 0, balance);
       const interest = balance * (Number(d.interestRate) || 0) / 12 / 100;
       return {
         id: d.id, label: d.label, balance, min, interest,
@@ -3060,7 +3155,48 @@ const DebtEngine = (() => {
     return Math.ceil(hi);
   }
 
-  return { project, simulate, principalSplit, extraNeededForMonths, isRevolving };
+  /* ---------- PAYMENTS AGAINST A BALANCE ----------
+     A payment bigger than the debt only takes the balance to zero, so what it
+     took off can be less than its amount. That difference has to be written on
+     the payment (debtApplied) or undoing it is a guess: $100 paid on a $50 debt
+     used to come back as $100. */
+  const cents = n => Math.round(n * 100) / 100;
+
+  // Put back what an existing payment took off. Payments written before
+  // debtApplied existed fall back to their amount, held to the original balance
+  // only when the debt stands at zero. That is the one case where the payment
+  // can have been cut short; anywhere above zero it came off in full.
+  function undoPayment(d, txn) {
+    const balance = Number(d.balance) || 0;
+    if (txn.debtApplied != null) return cents(balance + (Number(txn.debtApplied) || 0));
+    const back = balance + (Number(txn.amount) || 0);
+    const cap = Number(d.originalBalance);
+    return cents(balance <= 0 && isFinite(cap) && cap > 0 ? Math.min(back, cap) : back);
+  }
+  const isPaymentOn = (txn, d) => !!(txn && txn.categoryType === "debt" && txn.categoryId && txn.categoryId === d.id);
+
+  // Pure: the debts after swapping oldTxn for newTxn. Either can be null.
+  function applyPayment(debts, oldTxn, newTxn) {
+    return (debts || []).map(d => {
+      let balance = d.balance;
+      if (isPaymentOn(oldTxn, d)) balance = undoPayment(d, oldTxn);
+      if (isPaymentOn(newTxn, d)) balance = cents(Math.max(0, (Number(balance) || 0) - (Number(newTxn.amount) || 0)));
+      return { ...d, balance };
+    });
+  }
+  // newTxn stamped with what it really takes off, measured against the same
+  // debts and the same oldTxn applyPayment is given.
+  function withApplied(debts, oldTxn, newTxn) {
+    const next = { ...newTxn };
+    delete next.debtApplied;
+    const d = (debts || []).find(x => isPaymentOn(newTxn, x));
+    if (!d) return next;
+    const before = isPaymentOn(oldTxn, d) ? undoPayment(d, oldTxn) : (Number(d.balance) || 0);
+    next.debtApplied = cents(Math.max(0, Math.min(before, Number(newTxn.amount) || 0)));
+    return next;
+  }
+
+  return { project, simulate, applyPayment, withApplied, principalSplit, extraNeededForMonths, isRevolving };
 })();
 
 /* ============================================================
@@ -3252,24 +3388,32 @@ const ImportEngine = (() => {
   //       thousands-group, a leading "$", or accounting parens. Bare integers —
   //       signed or unsigned — never qualify in paste text (store ids like "1044"
   //       and reference codes look like bare integers).
-  //   CSV cells that hold a lone signed integer keep their parseFloat fallback in
-  //   goToReviewFromCsv, where a cell is unambiguously an amount.
+  //   (c) One decimal place ("$12.5") is read in full, but is not by itself a
+  //       currency signal, or "10.5 GAL" would become money.
+  //   (d) Banks also print the sign as a typographic minus or dash, after the
+  //       figure ("52.40-"), or with a space behind it ("- $52.40"). The spaced
+  //       hyphen only counts at the start of the text; mid-line it is just as
+  //       likely to be separating a name from a price.
+  //   CSV cells that hold a lone signed integer go through parseAmountCell,
+  //   where a cell is unambiguously an amount.
   function findAmounts(line) {
     const results = [];
-    const re = /(\()?(-)?(\$)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{2}))?(\))?/g;
+    const re = /(\()?(?:([-\u2212\u2013])(\s?))?(?:(\$)\s?)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?(\))?([-\u2212](?=\s|$))?/g;
     let m;
     while ((m = re.exec(line)) !== null) {
-      const openParen = m[1], minus = m[2], dollar = m[3];
-      const intPart = m[4] || "", decPart = m[5], closeParen = m[6];
+      const openParen = m[1], minus = m[2], gap = m[3], dollar = m[4];
+      const intPart = m[5] || "", decPart = m[6], closeParen = m[7], trailing = m[8];
       const startIdx = m.index;
-      const hasDec = !!decPart;
+      const hasDec = !!decPart && decPart.length === 2;
       const hasComma = /,/.test(intPart);
       const hasDollar = !!dollar;
       const hasParen = !!openParen && !!closeParen;
       // Boundary check for the leading minus.
       if (minus) {
         const before = startIdx > 0 ? line[startIdx - 1] : "";
-        const validBoundary = (startIdx === 0) || /\s/.test(before) || before === "$";
+        const validBoundary = gap
+          ? (minus === "\u2212" || !line.slice(0, startIdx).trim())
+          : ((startIdx === 0) || /\s/.test(before) || before === "$");
         if (!validBoundary) {
           // The "-" is a hyphen inside a word (e.g. "T-1044"). Skip only the minus
           // and let the regex re-scan from the digit position — that way a genuine
@@ -3282,11 +3426,22 @@ const ImportEngine = (() => {
       if (!hasDec && !hasComma && !hasDollar && !hasParen) continue;
       let v = parseFloat(intPart.replace(/,/g, "") + (decPart ? "." + decPart : ""));
       if (!isFinite(v)) continue;
-      if (hasParen || minus) v = -Math.abs(v);
+      if (hasParen || minus || trailing) v = -Math.abs(v);
       const raw = m[0];
       results.push({ value: v, index: startIdx, len: raw.length, raw });
     }
     return results;
+  }
+
+  // A spreadsheet cell, which holds one amount and nothing else, so a bare
+  // "-50" or "12.5" counts here even though it would not in running text.
+  function parseAmountCell(raw) {
+    const text = String(raw == null ? "" : raw).trim();
+    const toks = findAmounts(text);
+    if (toks.length) return toks[0].value;
+    const t = text.replace(/[\u2212\u2013]/g, "-").replace(/[^0-9.\-]/g, "");
+    const v = parseFloat(t);
+    return /\d-$/.test(t) ? -Math.abs(v) : v;
   }
 
   // CSV parser: handles quoted fields, escaped quotes, CRLF/LF, BOM.
@@ -3514,11 +3669,30 @@ const ImportEngine = (() => {
   // Closing balance from a parsed set of rows: the running balance on the
   // newest-dated row that has one. Returns null when the layout carries no
   // balance at all, which is the common case for two-column exports.
+  //
+  // Several rows can share that newest date, and which of them came last depends
+  // on which way the statement runs: the first in a newest-first list, the last
+  // in an oldest-first one. The dates say which; when every row is one day, the
+  // balances do, by which way round they add up. With neither, newest first,
+  // which is how banks list them.
   function closingBalanceOf(items) {
     const withBal = (items || []).filter(i => i && i.runningBalance != null && isFinite(i.runningBalance));
     if (!withBal.length) return null;
-    const newest = withBal.slice().sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-    return newest[newest.length - 1].runningBalance;
+    const newestDate = withBal.reduce((a, i) => (i.date > a ? i.date : a), withBal[0].date);
+    const newest = withBal.filter(i => i.date === newestDate);
+    let lean = 0; // above zero is oldest-first
+    for (let i = 0; i < withBal.length - 1; i++) {
+      const a = withBal[i], b = withBal[i + 1];
+      if (a.date !== b.date) lean += a.date < b.date ? 1 : -1;
+    }
+    if (!lean) {
+      for (let i = 0; i < newest.length - 1; i++) {
+        const a = newest[i], b = newest[i + 1];
+        if (Math.abs((a.runningBalance + b.amount) - b.runningBalance) < 0.011) lean++;
+        if (Math.abs((b.runningBalance + a.amount) - a.runningBalance) < 0.011) lean--;
+      }
+    }
+    return newest[lean > 0 ? newest.length - 1 : 0].runningBalance;
   }
 
   // Parse a statement whose dates live in headings rather than on each row.
@@ -3856,7 +4030,7 @@ const ImportEngine = (() => {
 
   return {
     parseDate, findDate, findAmounts,
-    csvParse, textParse, closingBalanceOf, balanceChainScore,
+    csvParse, parseAmountCell, textParse, closingBalanceOf, balanceChainScore,
     computePasteFingerprint, computeCsvFingerprint,
     normalizeMerchantKey, normalizeDescForCompare, cleanDescription,
     isExactDupe, findFuzzyMatch,
@@ -4315,29 +4489,10 @@ const UI = (() => {
     return false;
   }
 
-  // Pure: compute a new debts array given an "old" (existing) and "new" (post-edit)
-  // transaction. Restoring an old debt payment adds the amount back; applying a new
-  // debt payment subtracts it. Called for edits and deletes.
-  function applyDebtDelta(debts, oldTxn, newTxn) {
-    let next = (debts || []).map(d => ({ ...d }));
-    if (oldTxn && oldTxn.categoryType === "debt" && oldTxn.categoryId) {
-      next = next.map(d => {
-        if (d.id !== oldTxn.categoryId) return d;
-        const bal = (Number(d.balance) || 0) + (Number(oldTxn.amount) || 0);
-        const cap = Number(d.originalBalance);
-        const capped = isFinite(cap) && cap > 0 ? Math.min(bal, cap) : bal;
-        return { ...d, balance: Math.round(capped * 100) / 100 };
-      });
-    }
-    if (newTxn && newTxn.categoryType === "debt" && newTxn.categoryId) {
-      next = next.map(d => {
-        if (d.id !== newTxn.categoryId) return d;
-        const bal = Math.max(0, (Number(d.balance) || 0) - (Number(newTxn.amount) || 0));
-        return { ...d, balance: Math.round(bal * 100) / 100 };
-      });
-    }
-    return next;
-  }
+  // Called for new payments, edits and deletes; the arithmetic is in DebtEngine
+  // so the tests can reach it.
+  const applyDebtDelta = DebtEngine.applyPayment;
+  const withDebtApplied = DebtEngine.withApplied;
 
   /* ------------- SETUP FLOW ------------- */
   function renderSetup() {
@@ -5644,7 +5799,7 @@ const UI = (() => {
           const open = !!incExpanded[i.id];
           const clearedCount = landings.filter(l => l.entry).length;
           const entry = landings.length ? landings[0].entry : clearedFor(i.id);
-          const expected = Number(i.amount) || 0;
+          const expected = expectedThisMonth(s, i);
           const actual = entry ? (Number(entry.amount) || 0) : 0;
           const showActual = !multi && entry && Math.abs(actual - expected) >= 0.01;
           const freq = BudgetEngine.incomeFrequency(i);
@@ -5852,6 +6007,14 @@ const UI = (() => {
 
      incomeLog is untouched either way, so a pay day already ticked keeps the
      exact amount that was actually received. */
+  // What a once-a-month source is expected to bring this month: its own figure
+  // for the month when one was typed, otherwise the standing amount. The row
+  // prints it and the edit box opens on it, so tapping in and straight back out
+  // changes nothing.
+  function expectedThisMonth(s, src) {
+    const landing = BudgetEngine.landingsForMonth(s, src, s.currentMonth)[0];
+    return landing && landing.overridden ? landing.amount : (Number(src.amount) || 0);
+  }
   async function commitIncomeExpected(s) {
     if (!incExpEdit) return;
     const id = incExpEdit.id;
@@ -5859,10 +6022,8 @@ const UI = (() => {
     incExpEdit = null;
     const src = (s.income || []).find(x => x.id === id);
     if (!src) { render(); return; }
-    const parsed = parseFloat(raw.replace(/[^0-9.\-]/g, ""));
-    const month = s.currentMonth;
-    const landing = BudgetEngine.landingsForMonth(s, src, month)[0];
-    const now = landing ? landing.amount : (Number(src.amount) || 0);
+    const parsed = Util.parseMoney(raw);
+    const now = expectedThisMonth(s, src);
     const next = isFinite(parsed) ? Math.round(parsed * 100) / 100 : now;
     if (next === now) { render(); return; }
     try {
@@ -5895,7 +6056,7 @@ const UI = (() => {
       el.addEventListener("click", () => {
         const id = el.dataset.id;
         const src = (s.income || []).find(x => x.id === id);
-        incExpEdit = { id, value: src ? String(Number(src.amount) || 0) : "" };
+        incExpEdit = { id, value: src ? String(expectedThisMonth(s, src)) : "" };
         render();
       });
     });
@@ -6257,6 +6418,8 @@ const UI = (() => {
       transactions: (s.transactions || []).filter(t => !idSet.has(t.id)),
       debts: debts
     };
+    const ticks = BudgetEngine.billsPaidWithoutTxns(s, ids);
+    if (ticks) patch.billsPaid = ticks;
     try {
       await DataService.update(patch);
       removed.forEach(t => closeTxnEditor(t.id));
@@ -6270,7 +6433,10 @@ const UI = (() => {
 
   async function clearAllTransactions(s) {
     try {
-      await DataService.update({ transactions: [] });
+      const patch = { transactions: [] };
+      const ticks = BudgetEngine.billsPaidWithoutTxns(s, (s.transactions || []).map(t => t && t.id));
+      if (ticks) patch.billsPaid = ticks;
+      await DataService.update(patch);
       clearLogConfirmOpen = false;
       Object.keys(bulkSelection).forEach(k => delete bulkSelection[k]);
       bulkStagedCategoryId = null;
@@ -6544,7 +6710,7 @@ const UI = (() => {
     const old = findTxn(s, id);
     if (!ed || !old) return;
     formErrors["txn_" + id] = "";
-    const amount = parseFloat(ed.form.amount);
+    const amount = Util.parseMoney(ed.form.amount);
     if (!isFinite(amount) || amount <= 0) {
       formErrors["txn_" + id] = "ENTER A VALID AMOUNT"; render(); return;
     }
@@ -6565,7 +6731,7 @@ const UI = (() => {
     // next time it's opened and saved.
     const isDebtTxn = edCategoryType === "debt";
     const paymentType = isDebtTxn ? "cash" : ed.form.paymentType;
-    const updated = {
+    const updated = withDebtApplied(s.debts, old, {
       ...old,
       amount: Math.round(amount * 100) / 100,
       categoryId: edCategoryId,
@@ -6575,7 +6741,7 @@ const UI = (() => {
       note: (ed.form.note || "").toUpperCase().slice(0, 60),
       cardId: paymentType === "credit" ? (ed.form.cardId || null) : null,
       source: old.source || "manual"
-    };
+    });
     // Assigning a category to a previously-import-with-no-category txn:
     // clear the flag and also update merchantMap so future imports learn from it.
     if (updated.categoryId) delete updated.needsCategory;
@@ -6632,6 +6798,8 @@ const UI = (() => {
       transactions: (s.transactions||[]).filter(x => x.id !== id),
       debts: applyDebtDelta(s.debts, old, null)
     };
+    const ticks = BudgetEngine.billsPaidWithoutTxns(s, [id]);
+    if (ticks) patch.billsPaid = ticks;
     try {
       await DataService.update(patch);
       closeTxnEditor(id);
@@ -6661,7 +6829,7 @@ const UI = (() => {
   // transactions do: two phones logging at once must not clobber each other.
   async function submitIncome(s) {
     formErrors.income = "";
-    const amount = parseFloat(incomeForm.amount);
+    const amount = Util.parseMoney(incomeForm.amount);
     if (!isFinite(amount) || amount <= 0) {
       formErrors.income = "ENTER A VALID AMOUNT";
       render();
@@ -7041,7 +7209,7 @@ const UI = (() => {
   function receiptUseDetails() {
     if (!receiptScan || !receiptScan.parsed) return;
     const p = receiptScan.parsed;
-    const amt = parseFloat(p.amount);
+    const amt = Util.parseMoney(p.amount);
     if (!isFinite(amt) || amt <= 0) { receiptScan.error = "ENTER A VALID AMOUNT"; render(); return; }
     logForm.amount = String(amt);
     logForm.note = String(p.merchant || "").toUpperCase().slice(0, 60);
@@ -7066,7 +7234,7 @@ const UI = (() => {
 
   async function submitLog(s) {
     formErrors.log = "";
-    const amount = parseFloat(logForm.amount);
+    const amount = Util.parseMoney(logForm.amount);
     if (!isFinite(amount) || amount <= 0) {
       formErrors.log = "ENTER A VALID AMOUNT";
       render();
@@ -7084,7 +7252,7 @@ const UI = (() => {
     }
     const isCouple = s.settings && s.settings.mode === "couple";
     const person = isCouple ? logForm.person : (s.settings.names[0] || "ME").toUpperCase();
-    const txn = {
+    const txn = withDebtApplied(s.debts, null, {
       id: Util.uuid(),
       // A scanned receipt carries the date printed on it; anything typed by hand
       // is today, as it always was.
@@ -7102,17 +7270,12 @@ const UI = (() => {
       // just after a balance was confirmed from one that was already in it.
       createdAt: Date.now(),
       source: "manual"
-    };
+    });
     const patch = { transactions: DataService.appendTxns(txn), ...miscPatch };
 
     // If logging against a debt, decrement its balance
     if (categoryType === "debt") {
-      const debts = (s.debts||[]).map(d => {
-        if (d.id !== categoryId) return d;
-        const newBal = Math.max(0, (Number(d.balance)||0) - amount);
-        return { ...d, balance: Math.round(newBal * 100) / 100 };
-      });
-      patch.debts = debts;
+      patch.debts = applyDebtDelta(s.debts, null, txn);
     }
 
     if (!beginAppend("log")) return;
@@ -7515,7 +7678,7 @@ const UI = (() => {
         debt: d,
         label: label,
         kindLabel: kindLabel,
-        amount: Number(d.minimumPayment) || 0,
+        amount: BudgetEngine.debtMinThisMonth(s, d),
         dueDateOfMonth: Number(d.dueDateOfMonth) || 0,
         paidTxn: paidTxn
       };
@@ -8071,7 +8234,7 @@ const UI = (() => {
     root.querySelectorAll("[data-action=min-pay-min]").forEach(el => {
       el.addEventListener("click", () => {
         const d = (s.debts || []).find(x => x.id === el.dataset.id);
-        if (d) logDebtTickPayment(s, el.dataset.id, Number(d.minimumPayment) || 0);
+        if (d) logDebtTickPayment(s, el.dataset.id, BudgetEngine.debtMinThisMonth(s, d));
       });
     });
     root.querySelectorAll("[data-action=min-pay-custom]").forEach(el => {
@@ -8081,7 +8244,7 @@ const UI = (() => {
         if (!f) return;
         f.mode = "custom";
         // Prefill with the minimum so it's an edit, not a blank field.
-        f.amount = d ? String(Number(d.minimumPayment) || "") : "";
+        f.amount = d ? String(Math.round(BudgetEngine.debtMinThisMonth(s, d) * 100) / 100 || "") : "";
         f.error = "";
         render();
       });
@@ -8105,7 +8268,7 @@ const UI = (() => {
     root.querySelectorAll("[data-action=min-pay-save]").forEach(el => {
       el.addEventListener("click", () => {
         const f = minPayPrompts[el.dataset.id];
-        logDebtTickPayment(s, el.dataset.id, parseFloat(f ? f.amount : ""));
+        logDebtTickPayment(s, el.dataset.id, Util.parseMoney(f ? f.amount : ""));
       });
     });
     root.querySelectorAll("[data-action=min-pay-cancel]").forEach(el => {
@@ -8167,9 +8330,9 @@ const UI = (() => {
       render();
       return;
     }
-    const minAmt = Math.round((Number(debt.minimumPayment) || 0) * 100) / 100;
+    const minAmt = Math.round(BudgetEngine.debtMinThisMonth(s, debt) * 100) / 100;
     const isCouple = s.settings && s.settings.mode === "couple";
-    const txn = {
+    const txn = withDebtApplied(s.debts, null, {
       id: Util.uuid(),
       date: dateISO,
       amount: amount,
@@ -8187,7 +8350,7 @@ const UI = (() => {
       tickPay: true,
       createdAt: Date.now(),
       source: "manual"
-    };
+    });
     try {
       await DataService.update({
         transactions: DataService.appendTxns(txn),
@@ -8224,7 +8387,7 @@ const UI = (() => {
   function renderMinPayPrompt(s, debt) {
     const f = minPayPrompts[debt.id];
     if (!f) return "";
-    const minAmt = Math.round((Number(debt.minimumPayment) || 0) * 100) / 100;
+    const minAmt = Math.round(BudgetEngine.debtMinThisMonth(s, debt) * 100) / 100;
     const id = Util.esc(debt.id);
     // Date the payment actually left the account, not the day you got round to
     // ticking it. Import dedupe compares dates, so a date that matches what the
@@ -8660,14 +8823,14 @@ const UI = (() => {
     const f = debtPayForms[debtId];
     if (!f) return;
     f.error = "";
-    const amount = parseFloat(f.amount);
+    const amount = Util.parseMoney(f.amount);
     if (!isFinite(amount) || amount <= 0) { f.error = "ENTER A VALID AMOUNT"; render(); return; }
     const debt = (s.debts || []).find(d => d.id === debtId);
     if (!debt) { f.error = "DEBT NOT FOUND"; render(); return; }
     const isCouple = s.settings && s.settings.mode === "couple";
     const person = isCouple ? (f.person || "JOINT") : ((s.settings.names && s.settings.names[0]) || "ME").toUpperCase();
     const dateISO = Util.todayISO();
-    const txn = {
+    const txn = withDebtApplied(s.debts, null, {
       id: Util.uuid(),
       date: dateISO,
       amount: Math.round(amount * 100) / 100,
@@ -8681,7 +8844,7 @@ const UI = (() => {
       cardId: null,
       createdAt: Date.now(),
       source: "manual"
-    };
+    });
     // Reuse applyDebtDelta so the debt-balance reconciliation logic is shared
     // with the txn editor's save path — one source of truth for consistency.
     const patch = {
@@ -8736,8 +8899,8 @@ const UI = (() => {
         render(); return;
       }
     }
-    const balance = parseFloat(f.balance) || 0;
-    const min = parseFloat(f.minimumPayment) || 0;
+    const balance = Util.parseMoney(f.balance) || 0;
+    const min = Util.parseMoney(f.minimumPayment) || 0;
     const rate = parseFloat(f.interestRate) || 0;
     const linkCardId = (f.linkChoice === "yes" && f.pendingMatch) ? f.pendingMatch.targetId : null;
     const newDebt = {
@@ -10493,15 +10656,14 @@ const UI = (() => {
        Everything else in the form writes the record either way: a name, a
        cadence and a due day are facts about the thing, not about August. */
     const monthScoped = form.dataset.editScope === "month";
-    const typedAmount = parseFloat(String(values.amount == null ? "" : values.amount)
-      .replace(/[^0-9.]/g, ""));
+    const typedAmount = Util.parseMoney(values.amount);
     const patch = {};
     if (kind === "income") {
       const freqOk = BudgetEngine.INCOME_FREQUENCIES.some(f => f.id === values.frequency);
       const arr = (s.income||[]).map(i => i.id === id ? {
         ...i,
         label: (values.label||i.label).toUpperCase(),
-        amount: monthScoped ? (Number(i.amount) || 0) : (parseFloat(values.amount) || 0),
+        amount: monthScoped ? (Number(i.amount) || 0) : (Util.parseMoney(values.amount) || 0),
         dueDateOfMonth: parseInt(values.dueDateOfMonth,10) || 1,
         frequency: freqOk ? values.frequency : BudgetEngine.incomeFrequency(i).id
       } : i);
@@ -10516,7 +10678,7 @@ const UI = (() => {
       const arr = (s.bills||[]).map(b => b.id === id ? {
         ...b,
         label: (values.label||b.label).toUpperCase(),
-        amount: monthScoped ? (Number(b.amount) || 0) : (parseFloat(values.amount) || 0),
+        amount: monthScoped ? (Number(b.amount) || 0) : (Util.parseMoney(values.amount) || 0),
         dueDateOfMonth: parseInt(values.dueDateOfMonth,10) || 1,
         frequency: freqOk ? values.frequency : BudgetEngine.billFrequency(b).id
       } : b);
@@ -10528,19 +10690,19 @@ const UI = (() => {
       const arr = (s.spendingCategories||[]).map(c => c.id === id ? {
         ...c,
         label: (values.label||c.label).toUpperCase(),
-        budgeted: parseFloat(values.budgeted) || 0
+        budgeted: Util.parseMoney(values.budgeted) || 0
       } : c);
       patch.spendingCategories = arr;
     } else if (kind === "debt") {
       const arr = (s.debts||[]).map(d => {
         if (d.id !== id) return d;
-        const newBal = parseFloat(values.balance);
+        const newBal = Util.parseMoney(values.balance);
         return {
           ...d,
           label: (values.label||d.label).toUpperCase(),
           balance: isFinite(newBal) ? newBal : d.balance,
           originalBalance: Number(d.originalBalance) || (isFinite(newBal) ? newBal : d.balance),
-          minimumPayment: parseFloat(values.minimumPayment) || 0,
+          minimumPayment: Util.parseMoney(values.minimumPayment) || 0,
           interestRate: parseFloat(values.interestRate) || 0,
           // Blank stays unset so the bills list shows "-" rather than a made-up day.
           dueDateOfMonth: parseInt(values.dueDateOfMonth, 10) || null
@@ -10571,13 +10733,13 @@ const UI = (() => {
     const patch = {};
     if (kind === "income") {
       // Monthly by default; change it on the row's EDIT once it exists.
-      const item = { id: Util.uuid(), label: label.toUpperCase(), amount: parseFloat(f.amount)||0, dueDateOfMonth: parseInt(f.dueDateOfMonth,10)||1, frequency: "monthly" };
+      const item = { id: Util.uuid(), label: label.toUpperCase(), amount: Util.parseMoney(f.amount)||0, dueDateOfMonth: parseInt(f.dueDateOfMonth,10)||1, frequency: "monthly" };
       patch.income = [...(s.income||[]), item];
     } else if (kind === "bill" || kind === "savings") {
-      const item = { id: Util.uuid(), label: label.toUpperCase(), amount: parseFloat(f.amount)||0, dueDateOfMonth: parseInt(f.dueDateOfMonth,10)||1, category: kind };
+      const item = { id: Util.uuid(), label: label.toUpperCase(), amount: Util.parseMoney(f.amount)||0, dueDateOfMonth: parseInt(f.dueDateOfMonth,10)||1, category: kind };
       patch.bills = [...(s.bills||[]), item];
     } else if (kind === "spending") {
-      const item = { id: Util.uuid(), label: label.toUpperCase(), budgeted: parseFloat(f.budgeted)||0, type: "spending" };
+      const item = { id: Util.uuid(), label: label.toUpperCase(), budgeted: Util.parseMoney(f.budgeted)||0, type: "spending" };
       patch.spendingCategories = [...(s.spendingCategories||[]), item];
     } else if (kind === "bank") {
       patch.banks = [...(s.banks||[]), { id: Util.uuid(), label: label.toUpperCase() }];
@@ -10970,8 +11132,7 @@ const UI = (() => {
       const desc = row[profile.descriptionColumn] || "";
       const iso = ImportEngine.parseDate(dateRaw);
       if (!iso) continue;
-      const amtToks = ImportEngine.findAmounts(amtRaw) || [];
-      const amount = amtToks.length ? amtToks[0].value : parseFloat(String(amtRaw).replace(/[^0-9.\-]/g, ""));
+      const amount = ImportEngine.parseAmountCell(amtRaw);
       if (!isFinite(amount)) continue;
       // Same rule as the screenshot parser: a zero row is a placeholder, not a
       // transaction, and importing it only makes a purchase look like two.
@@ -10979,8 +11140,7 @@ const UI = (() => {
       // Only read when a balance column was mapped for this bank's layout.
       let runningBalance = null;
       if (profile.balanceColumn != null) {
-        const balToks = ImportEngine.findAmounts(row[profile.balanceColumn] || "") || [];
-        const bal = balToks.length ? balToks[0].value : parseFloat(String(row[profile.balanceColumn] || "").replace(/[^0-9.\-]/g, ""));
+        const bal = ImportEngine.parseAmountCell(row[profile.balanceColumn]);
         if (isFinite(bal)) runningBalance = bal;
       }
       items.push({ date: iso, amount, description: desc, runningBalance });
@@ -11381,6 +11541,9 @@ const UI = (() => {
        place — final date, final amount, pending cleared — and the incoming row
        is dropped rather than added. */
     const settled = {};
+    // Dropped incoming row id -> the pending row it settled into, so a bill tick
+    // points at the transaction that was kept.
+    const keptAs = {};
     const pendingHeld = (s.transactions || []).filter(t => t && t.pending);
     if (pendingHeld.length) {
       const taken = new Set();
@@ -11402,6 +11565,7 @@ const UI = (() => {
         if (!hit) continue;
         taken.add(hit.id);
         settled[hit.id] = { date: t.date, amount: t.amount, month: t.month, note: t.note };
+        keptAs[t.id] = hit.id;
         newTxns.splice(i, 1);
       }
     }
@@ -11409,17 +11573,15 @@ const UI = (() => {
     // rows are still never written as transactions.
     const newIncome = [];
     const existingLog = s.incomeLog || [];
-    const clearedThisRun = new Set();
     for (const r of flow.reviewRows) {
       const m = r.incomeMatch;
       if (!m) continue;
       if (!(m.tier === "exact" || m.answer === "yes")) continue;
       const monthYM = String(r.date || "").slice(0, 7) || s.currentMonth;
-      // One clear per source per month, counting both what's already stored and
-      // what this same import is about to write.
-      const alreadyStored = existingLog.some(e => e && e.incomeId === m.incomeId && e.month === monthYM);
-      const key = m.incomeId + "|" + monthYM;
-      if (alreadyStored || clearedThisRun.has(key)) continue;
+      // One clear per pay day, counting both what's already stored and what
+      // this same import is about to write.
+      const src = (s.income || []).find(x => x && x.id === m.incomeId) || { id: m.incomeId };
+      if (BudgetEngine.paycheckLogged(src, r.date, existingLog.concat(newIncome))) continue;
       const entry = {
         id: Util.uuid(),
         incomeId: m.incomeId,
@@ -11436,7 +11598,6 @@ const UI = (() => {
       if (r.merchantKey) entry.merchantKey = r.merchantKey;
       // Two-tier dupe check against the income log itself.
       if (incomeLogDupe(entry, existingLog.concat(newIncome))) continue;
-      clearedThisRun.add(key);
       newIncome.push(entry);
     }
 
@@ -11465,9 +11626,11 @@ const UI = (() => {
       if (!m) continue;
       if (!(m.tier === "exact" || m.answer === "yes")) continue;
       const monthYM = String(r.date || "").slice(0, 7) || s.currentMonth;
+      const txnId = keptAs[r.id] || r.id;
+      const key = BudgetEngine.billKeyForPayment({ ...s, billsPaid: billsPaidPatch }, m.billId, r.date, txnId);
+      if (!key) continue;
       const forMonth = { ...(billsPaidPatch[monthYM] || {}) };
-      if (forMonth[m.billId] && forMonth[m.billId].paid) continue;
-      forMonth[m.billId] = {
+      forMonth[key] = {
         paid: true,
         paidDate: r.date,
         amount: Math.round((Number(r.amount) || 0) * 100) / 100,
@@ -11475,7 +11638,7 @@ const UI = (() => {
         source: "import",
         // Points at the transaction written for this same row, which is what
         // keeps the balance from subtracting this payment twice.
-        txnId: r.id
+        txnId: txnId
       };
       billsPaidPatch[monthYM] = forMonth;
       billsPaidCount++;
