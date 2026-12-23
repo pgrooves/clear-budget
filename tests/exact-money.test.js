@@ -104,14 +104,15 @@ module.exports = function run() {
   {
     const cleaner = { id: "b", label: "CLEANER", amount: 100, dueDateOfMonth: 3, frequency: "weekly" };
     const rec = (paidDate, txnId) => ({ paid: true, paidDate, amount: 100, createdAt: 2, txnId });
+    const keyFor = (...a) => { const x = B.billSlotForPayment(...a); return x && x.key; };
     const s = paid => household({ bills: [cleaner, { id: "r", amount: 9, dueDateOfMonth: 1 }], billsPaid: { "2026-08": paid } });
-    t.is("Aug 3 ticks the first", B.billKeyForPayment(s({}), "b", "2026-08-03", "x"), "b");
-    t.is("Aug 10 ticks the second", B.billKeyForPayment(s({ b: rec("2026-08-03", "x") }), "b", "2026-08-10", "y"), "b:1");
-    t.is("Aug 10 alone leaves Aug 3 owed", B.billKeyForPayment(s({}), "b", "2026-08-10", "y"), "b:1");
-    t.is("already ticked by hand is not ticked again", B.billKeyForPayment(s({ "b:1": rec("2026-08-10", null) }), "b", "2026-08-11", "y"), null);
-    t.is("a pending payment that posts is not a second one", B.billKeyForPayment(s({ "b:1": rec("2026-08-10", "y") }), "b", "2026-08-12", "y"), null);
-    t.is("a monthly bill still takes one", B.billKeyForPayment(s({ r: rec("2026-08-01", "q") }), "r", "2026-08-20", "y"), null);
-    t.is("tithe, which is not a stored bill, still works", B.billKeyForPayment(s({}), "tithe", "2026-08-03", "x"), "tithe");
+    t.is("Aug 3 ticks the first", keyFor(s({}), "b", "2026-08-03", "x"), "b");
+    t.is("Aug 10 ticks the second", keyFor(s({ b: rec("2026-08-03", "x") }), "b", "2026-08-10", "y"), "b:1");
+    t.is("Aug 10 alone leaves Aug 3 owed", keyFor(s({}), "b", "2026-08-10", "y"), "b:1");
+    t.is("already ticked by hand is not ticked again", keyFor(s({ "b:1": rec("2026-08-10", null) }), "b", "2026-08-11", "y"), null);
+    t.is("a pending payment that posts is not a second one", keyFor(s({ "b:1": rec("2026-08-10", "y") }), "b", "2026-08-12", "y"), null);
+    t.is("a monthly bill still takes one", keyFor(s({ r: rec("2026-08-01", "q") }), "r", "2026-08-20", "y"), null);
+    t.is("tithe, which is not a stored bill, still works", keyFor(s({}), "tithe", "2026-08-03", "x"), "tithe");
   }
 
   t.section("A minimum is never more than what is left");

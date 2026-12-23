@@ -951,7 +951,7 @@
 
 // Build version. Surfaced in Settings > HOUSEHOLD so a stale cache is diagnosable.
 // Bump every round.
-const APP_VERSION = "V61";
+const APP_VERSION = "V62";
 
 /* ============================================================
    FIREBASE INIT
@@ -1017,10 +1017,17 @@ const Util = (() => {
   function fmtMoney(n, decimals) {
     decimals = decimals || 0;
     if (!isFinite(n)) n = 0;
-    const neg = n < 0;
     const abs = Math.abs(n);
     const s = abs.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
-    return (neg ? "-$" : "$") + s;
+    // Judged on what is printed: 30 cents under zero shown in whole dollars is
+    // $0, not "-$0".
+    return (n < 0 && /[1-9]/.test(s) ? "-$" : "$") + s;
+  }
+  // How many decimals a list of figures needs so the rows add up to the total
+  // printed under them. Rounding each row to the dollar on its own cannot
+  // promise that: four rows of $100.50 read $101 each above a total of $402.
+  function centsNeeded(list) {
+    return (list || []).some(n => Math.abs(Number(n) - Math.round(Number(n))) >= 0.005) ? 2 : 0;
   }
   function fmtMonthShort(ym) {
     if (!ym) return "";
@@ -1099,7 +1106,9 @@ const Util = (() => {
     if (s.length === 10) return s.slice(0, 5) + "-" + s.slice(5);
     return s;
   }
-  return { esc, fmtMoney, fmtMonthShort, fmtMonthLong, fmtDateShort, todayISO, currentMonthYM, nextMonthYM, prevMonthYM, daysSince, parseMoney, uuid, fmtCode };
+  // A figure in full: whole dollars when it is whole dollars, cents when not.
+  function fmtExact(n) { return fmtMoney(n, centsNeeded([n])); }
+  return { esc, fmtMoney, fmtExact, centsNeeded, fmtMonthShort, fmtMonthLong, fmtDateShort, todayISO, currentMonthYM, nextMonthYM, prevMonthYM, daysSince, parseMoney, uuid, fmtCode };
 })();
 
 /* ============================================================
@@ -1238,26 +1247,105 @@ const BudgetEngine = (() => {
   // lands each time. A month is not one paycheck: where a fortnightly earner's
   // paydays sit relative to the bills is the whole point of the cash-flow walk,
   // so every landing has to be its own dated event.
-  function incomeLandings(inc, lastDay) {
+  function incomeLandings(inc, lastDay, ym) {
     const freq = incomeFrequency(inc);
+    // Monthly and rarer. Quarterly and yearly have no payday in most months,
+    // so they keep contributing their averaged monthly share rather than
+    // implying a lump sum that isn't coming.
+    const each = freq.perMonth >= 1 ? num(inc && inc.amount) : cents(incomeMonthlyAmount(inc));
+    return cadenceDays(inc, freq, lastDay, ym).map(day => ({ day, amount: each }));
+  }
+  function cents(n) { return Math.round(num(n) * 100) / 100; }
+
+  /* ---------- REAL DATES, NOT A CYCLE THAT RESTARTS ----------
+     Every other Friday does not care what month it is. Counting fourteen days
+     from a day of the month started the count again on every 1st, so a
+     fortnightly earner got anywhere from 12 to 35 pay days a year instead of
+     26, and almost never on the right date.
+
+     So a weekly or fortnightly item carries nextDate, one real date it lands
+     on, and every other date is counted from that. Nothing without one changes:
+     it goes on using its day of the month until a date is entered.
+
+     nextDate also says where the count starts. Dates before it are not invented
+     as owed or missed, with one exception: nextDateSetOn is the day it was typed
+     in, and anything the month had already asked for before that day stays, so
+     setting a date cannot quietly write off last week's unpaid bill. Months
+     before the one nextDate falls in keep the dates they had: priorDate if there
+     was an earlier real date, the day of the month if there was not. */
+  const VALID_ISO = /^\d{4}-\d{2}-\d{2}$/;
+  // Whole days since 1970 in UTC, so a clock change can never add or lose one.
+  function dayNumber(iso) {
+    const text = String(iso || "");
+    if (!VALID_ISO.test(text)) return NaN;
+    const t = Date.parse(text + "T00:00:00Z");
+    return isFinite(t) && new Date(t).toISOString().slice(0, 10) === text ? Math.round(t / 86400000) : NaN;
+  }
+  function isRealDate(iso) { return isFinite(dayNumber(iso)); }
+  function countsInDays(freq) { return freq.everyDays > 0 && freq.everyDays < 15; }
+  function frequencyOf(item) {
+    return INCOME_FREQUENCIES.find(f => f.id === (item && item.frequency)) || INCOME_FREQUENCIES.find(f => f.id === "monthly");
+  }
+  // The real date this item's days are counted from in a given month, or null.
+  function countFrom(item, ym) {
+    const next = item && item.nextDate;
+    if (!isRealDate(next)) return null;
+    if (!ym || ym >= next.slice(0, 7)) return next;
+    return isRealDate(item.priorDate) ? item.priorDate : null;
+  }
+  function cadenceDays(item, freq, last, ym) {
+    const typed = Math.max(1, Math.min(31, num(item && item.dueDateOfMonth) || 1));
     // A 31st pay date in a 30-day month would otherwise produce no landing at
     // all and read as a month with no income.
-    const first = Math.max(1, Math.min(lastDay, num(inc && inc.dueDateOfMonth) || 1));
-    const each = num(inc && inc.amount);
-    const out = [];
-    if (freq.everyDays > 0 && freq.everyDays < 15) {
-      for (let d = first; d <= lastDay; d += freq.everyDays) out.push({ day: d, amount: each });
+    const first = Math.min(last, typed);
+    const days = [];
+    if (countsInDays(freq)) {
+      const from = ym ? countFrom(item, ym) : null;
+      const n = freq.everyDays;
+      const start = from ? 1 + (((dayNumber(from) - dayNumber(ym + "-01")) % n) + n) % n : first;
+      for (let d = start; d <= last; d += n) days.push(d);
     } else if (freq.id === "semimonthly") {
       // Twice a month is a pair of fixed dates, not a 15-day cycle: stepping it
       // would fit a third landing into a 31-day month and overstate the year.
-      out.push({ day: first, amount: each });
-      out.push({ day: Math.min(first + 15, lastDay), amount: each });
+      // The second is whatever was entered, or half a month from the first.
+      const second = num(item && item.secondDay);
+      days.push(first);
+      days.push(Math.min(last, second >= 1 && second <= 31 && second !== typed
+        ? second : (typed <= 16 ? typed + 15 : typed - 15)));
     } else {
-      // Monthly and rarer. Quarterly and yearly have no payday in most months,
-      // so they keep contributing their averaged monthly share rather than
-      // implying a lump sum that isn't coming.
-      out.push({ day: first, amount: freq.perMonth >= 1 ? each : incomeMonthlyAmount(inc) });
+      days.push(first);
     }
+    return days;
+  }
+  // A date the count reaches but the item had not started by. See nextDateSetOn.
+  function beforeStart(item, dateISO) {
+    if (!countsInDays(frequencyOf(item)) || !isRealDate(item && item.nextDate)) return false;
+    if (dateISO >= item.nextDate) return false;
+    return !(isRealDate(item.nextDateSetOn) && dateISO < item.nextDateSetOn);
+  }
+  // Weekly or fortnightly with no real date yet, so its dates are a guess.
+  function needsNextDate(item) {
+    return countsInDays(frequencyOf(item)) && !isRealDate(item && item.nextDate);
+  }
+  // The first date on or after `fromISO`, or null when no real date is known.
+  function nextDateFor(item, fromISO) {
+    const freq = frequencyOf(item);
+    if (!countsInDays(freq) || !isRealDate(item && item.nextDate)) return null;
+    const a = dayNumber(item.nextDate), from = Math.max(a, dayNumber(fromISO));
+    return new Date((a + Math.ceil((from - a) / freq.everyDays) * freq.everyDays) * 86400000).toISOString().slice(0, 10);
+  }
+  // The item with a real date typed into it. `existing` false means it is new,
+  // so nothing before the date can be outstanding.
+  function withNextDate(item, dateISO, existing) {
+    const out = { ...item };
+    const today = Util.todayISO();
+    if (!countsInDays(frequencyOf(item)) || !isRealDate(dateISO)) return out;
+    if (nextDateFor(item, today) === dateISO) return out;
+    if (isRealDate(item.nextDate)) out.priorDate = item.nextDate;
+    out.nextDate = dateISO;
+    if (existing) out.nextDateSetOn = today; else delete out.nextDateSetOn;
+    // Still what the lists sort by and what an older build would read.
+    out.dueDateOfMonth = Number(dateISO.slice(8, 10));
     return out;
   }
   /* ---------- ONE SLOT PER LANDING ----------
@@ -1299,7 +1387,7 @@ const BudgetEngine = (() => {
     const month = ym || (s && s.currentMonth);
     const last = daysInMonthOf(month);
     const edits = ((s && s.incomeLandingEdits) || {})[month] || {};
-    const slots = incomeLandings(inc, last).map((l, index) => {
+    const slots = incomeLandings(inc, last, safeYM(month)).map((l, index) => {
       const key = incomeLandingKey(inc, index);
       const edit = edits[key] || null;
       // A moved pay day keeps its index, so the entry occupying that slot —
@@ -1315,6 +1403,7 @@ const BudgetEngine = (() => {
         moved: moved != null && moved !== l.day,
         overridden: paid !== l.amount,
         note: (edit && edit.note) ? String(edit.note) : "",
+        early: beforeStart(inc, isoOf(month, l.day)),
         entry: null
       };
     });
@@ -1329,16 +1418,19 @@ const BudgetEngine = (() => {
     entries.forEach(e => {
       const idx = e.landingIndex;
       if (typeof idx === "number" && slots[idx] && !slots[idx].entry) slots[idx].entry = e;
-      else untagged.push(e);
+      // Below zero means "belongs to no pay day": it is still money received,
+      // but it must not fill a slot that is still to come.
+      else if (!(typeof idx === "number" && idx < 0)) untagged.push(e);
     });
+    const inOrder = slots.filter(l => !l.early).sort((a, b) => a.usualDay - b.usualDay || a.index - b.index);
     untagged.forEach(e => {
-      const slot = slots.find(l => !l.entry);
+      const slot = inOrder.find(l => !l.entry);
       if (slot) slot.entry = e;
     });
     // Moving a pay day past its neighbour would otherwise print the month out
     // of order. Callers that need a particular landing look it up by index or
     // by key, never by position — see landingForKey and toggleIncomeCleared.
-    return slots.sort((a, b) => a.day - b.day || a.index - b.index);
+    return slots.filter(l => l.entry || !l.early).sort((a, b) => a.day - b.day || a.index - b.index);
   }
   // Resolve a landing key back to its source and landing. Accepts a bare
   // income id too, which is landing zero.
@@ -1351,12 +1443,21 @@ const BudgetEngine = (() => {
     const landing = landingsForMonth(s, inc, ym || s.currentMonth).find(l => l.key === raw);
     return landing ? { inc, landing } : null;
   }
+  // The day an item first lands in a month, for sorting. Undated goes last.
+  function firstDayIn(item, ym) {
+    const freq = frequencyOf(item);
+    if (countsInDays(freq) && isRealDate(item.nextDate)) {
+      const days = cadenceDays(item, freq, daysInMonthOf(ym), safeYM(ym));
+      return days.find(d => !beforeStart(item, isoOf(ym, d))) || 99;
+    }
+    return num(item && item.dueDateOfMonth) || 99;
+  }
   // Pay-date order, which is how they actually arrive. Undated sources sort
   // last rather than pretending to be the 1st.
   function incomeByDate(s) {
     return (s.income || []).slice().sort((a, b) => {
-      const da = num(a.dueDateOfMonth) || 99;
-      const db = num(b.dueDateOfMonth) || 99;
+      const da = firstDayIn(a, s.currentMonth);
+      const db = firstDayIn(b, s.currentMonth);
       if (da !== db) return da - db;
       return String(a.label || "").localeCompare(String(b.label || ""));
     });
@@ -1391,9 +1492,9 @@ const BudgetEngine = (() => {
   // Only counts incomeLog entries not explicitly opted out via the LOG INCOME
   // form's TITHE? chip (entry.tithe === false). Older/imported entries with no
   // flag at all still count, same as before this existed.
-  function titheOnReceived(s) {
+  function titheOnReceived(s, ym) {
     if (!titheEnabled(s)) return 0;
-    const m = s.currentMonth;
+    const m = ym || s.currentMonth;
     const titheableReceived = (s.incomeLog || [])
       .filter(e => e && e.month === m && e.tithe !== false)
       .reduce((a, e) => a + num(e.amount), 0);
@@ -1406,18 +1507,21 @@ const BudgetEngine = (() => {
   // /^__.*__$/ and silently rejects writes that use one (this is why marking
   // the tithe row paid failed with "COULDN'T SAVE").
   function titheBillView(s) {
-    return { id: "tithe", label: "TITHE", amount: tithe(s), dueDateOfMonth: 0, isTithe: true };
+    return { id: "tithe", label: "TITHE", amount: titheDue(s), dueDateOfMonth: 0, isTithe: true };
   }
   /* This month's tithe, split across the pay days it will actually be taken
      from — one tickable share per landing, in date order.
 
-     Shares are prorated INSIDE each source rather than across all of them.
-     A source's monthly tithe is its monthly-equivalent income times the rate,
-     and a fortnightly source lands three times in some months and twice in
-     others; splitting its own share between its own landings keeps each
-     source contributing exactly what it owes, and keeps the whole list adding
-     up to the figure on the TITHE row. A breakdown that doesn't sum to the
-     number above it is worse than no breakdown.
+     Each share is the rate on what that pay day brings: the amount received
+     once it has landed, the amount expected until then. 10% of a $2,000 check
+     is $200, and it is $200 in a month with three of them too. This used to
+     spread a smoothed month across the pay days, which made the same check
+     $216.67 in one month and $144.44 in the next.
+
+     Money received outside the schedule (a side job, a bonus) gets a row of its
+     own unless it was logged with TITHE? set to NO, and a paycheck logged that
+     way owes nothing either. The list adds up to titheDue, which is the figure
+     on the TITHE row.
 
      legacyKey is the pre-split "whole source" id. Records written under it
      still exist, so the earliest landing answers to both and an old tick can
@@ -1429,24 +1533,40 @@ const BudgetEngine = (() => {
     // be tickable from an older screen.
     const rate = titheEnabled(s) ? tithePercent(s) / 100 : 0;
     const out = [];
+    const placed = new Set();
     (s.income || []).forEach(i => {
       if (num(i.amount) <= 0) return;
-      const slots = landingsForMonth(s, i, month);
-      const total = slots.reduce((a, l) => a + l.amount, 0);
-      const sourceShare = incomeMonthlyAmount(i) * rate;
-      slots.forEach(l => out.push({
-        incomeId: i.id,
-        label: String(i.label || "INCOME"),
-        index: l.index,
-        date: l.date,
-        amount: l.amount,
-        share: total > 0 ? sourceShare * (l.amount / total) : 0,
-        received: !!l.entry,
-        key: "tithe:" + i.id + ":" + l.index,
-        legacyKey: l.index === 0 ? "tithe:" + i.id : null
-      }));
+      landingsForMonth(s, i, month).forEach(l => {
+        if (l.entry) placed.add(l.entry);
+        const skip = !!(l.entry && l.entry.tithe === false);
+        out.push({
+          incomeId: i.id,
+          label: String(i.label || "INCOME"),
+          index: l.index,
+          date: l.date,
+          amount: l.amount,
+          share: skip ? 0 : cents((l.entry ? num(l.entry.amount) : l.amount) * rate),
+          received: !!l.entry,
+          key: "tithe:" + i.id + ":" + l.index,
+          legacyKey: l.index === 0 ? "tithe:" + i.id : null
+        });
+      });
+    });
+    (s.incomeLog || []).forEach((e, n) => {
+      if (!e || e.month !== month || e.tithe === false || placed.has(e) || num(e.amount) <= 0) return;
+      out.push({
+        incomeId: e.incomeId || null, label: String(e.label || "INCOME"), index: -1,
+        date: String(e.date || month + "-01"), amount: num(e.amount),
+        share: cents(num(e.amount) * rate), received: true,
+        key: "tithe:log:" + (e.id || n), legacyKey: null
+      });
     });
     return out.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  }
+  // What a month's pay days actually call for. tithe() is the smoothed monthly
+  // figure the budget is planned on; this is the one that is owed.
+  function titheDue(s, ym) {
+    return cents(titheLandings(s, ym).reduce((a, l) => a + l.share, 0));
   }
   // The paid record covering a landing, under either id. Returns the key it
   // was found under so a tick always removes the record that actually exists.
@@ -1477,9 +1597,13 @@ const BudgetEngine = (() => {
     const month = ym || s.currentMonth;
     const paid = (s.billsPaid || {})[month] || {};
     const ok = accept || (rec => !!(rec && rec.paid));
+    // Settled after the month closed, on top of whatever was given during it,
+    // so it is not part of what a lump already covers.
+    const late = Object.keys(paid).filter(isLateTitheKey)
+      .reduce((a, k) => a + (ok(paid[k]) ? num(paid[k].amount) : 0), 0);
     const lump = paid["tithe"];
-    if (lump && lump.paid) return ok(lump) ? num(lump.amount) : 0;
-    let total = 0;
+    if (lump && lump.paid) return late + (ok(lump) ? num(lump.amount) : 0);
+    let total = late;
     const counted = {};
     // Through the landings, so a pre-split record and its per-pay-day
     // replacement resolve to one share rather than two.
@@ -1493,12 +1617,13 @@ const BudgetEngine = (() => {
     // answer to, but the money still left the account, so it keeps counting
     // instead of quietly reappearing as spendable.
     Object.keys(paid).forEach(k => {
-      if (k === "tithe" || k.indexOf("tithe:") !== 0 || counted[k]) return;
+      if (k === "tithe" || k.indexOf("tithe:") !== 0 || counted[k] || isLateTitheKey(k)) return;
       if (ok(paid[k])) total += num(paid[k].amount);
     });
     return total;
   }
   function tithePaidIn(s, ym) { return tithePaidTotal(s, ym || s.currentMonth); }
+  function isLateTitheKey(k) { return String(k).indexOf("tithe:late") === 0; }
   function isTitheKey(k) { return k === "tithe" || String(k).indexOf("tithe:") === 0; }
   /* ---------- BILLS THAT LAND MORE THAN ONCE ----------
      "Recurring" is not the same as "monthly". A weekly cleaner and a
@@ -1541,16 +1666,7 @@ const BudgetEngine = (() => {
     const month = ym || s.currentMonth;
     const freq = billFrequency(bill);
     const last = daysInMonthOf(month);
-    const first = Math.max(1, Math.min(last, num(bill.dueDateOfMonth) || 1));
-    const days = [];
-    if (freq.everyDays > 0 && freq.everyDays < 15) {
-      for (let d = first; d <= last; d += freq.everyDays) days.push(d);
-    } else if (freq.id === "semimonthly") {
-      days.push(first);
-      days.push(Math.min(first + 15, last));
-    } else {
-      days.push(first);
-    }
+    const days = cadenceDays(bill, freq, last, safeYM(month));
     const paid = (s.billsPaid || {})[month] || {};
     const over = (s.billAmounts || {})[month] || {};
     const edits = (s.billOccEdits || {})[month] || {};
@@ -1573,9 +1689,11 @@ const BudgetEngine = (() => {
         rec: rec || null,
         paid: !!(rec && rec.paid)
       };
-    // Moving one occurrence past another would otherwise print the month out
-    // of order. Keys are already fixed above, so sorting only affects display.
-    }).sort((a, b) => a.day - b.day || a.index - b.index);
+    })
+      .filter(o => o.rec || !beforeStart(bill, isoOf(month, o.usualDay)))
+      // Moving one occurrence past another would otherwise print the month out
+      // of order. Keys are already fixed above, so sorting only affects display.
+      .sort((a, b) => a.day - b.day || a.index - b.index);
   }
   // Resolve an occurrence key back to its bill and occurrence. Accepts a bare
   // bill id too, which is occurrence zero.
@@ -1621,8 +1739,7 @@ const BudgetEngine = (() => {
     return freq.everyDays > 0 ? Math.floor(freq.everyDays / 2) : 0;
   }
   function daysApart(a, b) {
-    const t = iso => Date.parse(String(iso || "") + "T00:00:00Z");
-    const n = Math.abs(t(a) - t(b)) / 86400000;
+    const n = Math.abs(dayNumber(a) - dayNumber(b));
     return isFinite(n) ? n : Infinity;
   }
   // Is a deposit on this date already in the income log for this source?
@@ -1632,24 +1749,137 @@ const BudgetEngine = (() => {
     return (log || []).some(e => e && inc && e.incomeId === inc.id &&
       (half ? daysApart(e.date, dateISO) <= half : e.month === month));
   }
-  // The billsPaid key an imported payment should tick, or null when it is
-  // already accounted for. Nearest unpaid date wins.
-  function billKeyForPayment(s, billId, dateISO, txnId) {
+  /* Which pay day a deposit belongs to, for a source on real dates: the nearest
+     one still open, within half a cycle. Undefined otherwise, which leaves it to
+     fill the earliest open slot the way it always has. */
+  function landingIndexFor(s, inc, dateISO, log) {
+    if (!inc || !countsInDays(incomeFrequency(inc)) || !isRealDate(inc.nextDate)) return undefined;
+    const half = halfCycle(incomeFrequency(inc));
+    const open = landingsForMonth(log ? { ...s, incomeLog: log } : s, inc, String(dateISO || "").slice(0, 7))
+      .filter(l => !l.entry && daysApart(l.date, dateISO) <= half)
+      .sort((a, b) => daysApart(a.date, dateISO) - daysApart(b.date, dateISO));
+    return open.length ? open[0].index : undefined;
+  }
+  /* The billsPaid slot a payment belongs to, as { month, key }, or null when it
+     is already accounted for. The nearest unpaid date wins, and that includes a
+     date still owed from a month that has closed: a bill due on the 28th and
+     paid on the 2nd is last month's, not this one's.
+
+     A slot ticked by hand with no transaction behind it is that same payment
+     turning up again. An import leaves it alone; `relink` (a transaction being
+     filed under the bill by hand) returns it, so the tick can point at the
+     transaction and the money stops being counted twice. */
+  function billSlotForPayment(s, billId, dateISO, txnId, relink) {
     const month = String(dateISO || "").slice(0, 7);
-    const paid = (s.billsPaid || {})[month] || {};
-    const taken = Object.keys(paid).some(k => paid[k] && paid[k].paid && txnId && paid[k].txnId === txnId);
-    if (taken) return null;
+    const all = s.billsPaid || {};
+    const mine = k => k === billId || k.indexOf(billId + ":") === 0;
+    for (const m of Object.keys(all)) {
+      for (const k of Object.keys(all[m] || {})) {
+        const rec = all[m][k];
+        if (rec && rec.paid && txnId && rec.txnId === txnId && (!relink || mine(k))) return relink ? { month: m, key: k } : null;
+      }
+    }
     const bill = (s.bills || []).find(b => b && b.id === billId);
-    const occs = bill ? billOccurrences(s, bill, month) : [];
-    // Tithe is not a stored bill, and a once-a-month bill has one slot.
-    if (occs.length < 2) return paid[billId] && paid[billId].paid ? null : billId;
-    // Ticked by hand with no transaction behind it: this is that same payment
-    // turning up on the statement, not another one.
-    const half = halfCycle(billFrequency(bill));
-    if (occs.some(o => o.paid && !o.rec.txnId && daysApart(o.rec.paidDate, dateISO) <= half)) return null;
-    const open = occs.filter(o => !o.paid)
-      .sort((a, b) => daysApart(a.date, dateISO) - daysApart(b.date, dateISO) || a.index - b.index);
-    return open.length ? open[0].key : null;
+    // Tithe is not a stored bill; it has the one slot.
+    const slots = bill
+      ? billOccurrences(s, bill, month).map(o => ({ month, key: o.key, date: o.date, rec: o.rec }))
+      : [{ month, key: billId, date: dateISO, rec: (all[month] || {})[billId] || null }];
+    const single = slots.length < 2;
+    let carried = 0;
+    Object.keys(s.carryOver || {}).forEach(m => {
+      if (m >= month) return;
+      const owed = (s.carryOver[m] || {}).bills || {};
+      Object.keys(owed).filter(mine).forEach(k => {
+        carried++;
+        slots.push({ month: m, key: k, date: owed[k].date, rec: (all[m] || {})[k] || null });
+      });
+    });
+    const near = (bill && halfCycle(billFrequency(bill))) || 5;
+    const gap = x => daysApart(x.date, dateISO);
+    const paid = x => !!(x.rec && x.rec.paid);
+    const byHand = slots.filter(x => paid(x) && !x.rec.txnId &&
+      ((single && !carried) || daysApart(x.rec.paidDate, dateISO) <= near));
+    if (byHand.length) return relink ? byHand.sort((a, b) => gap(a) - gap(b))[0] : null;
+    const open = slots.filter(x => !paid(x)).sort((a, b) => gap(a) - gap(b));
+    return open.length ? { month: open[0].month, key: open[0].key } : null;
+  }
+  /* Changing how an item is dated renumbers its dates, and everything already
+     recorded this month is stored by number. Left alone, a tick made on the 1st
+     would reappear on whichever date is now first. This moves each record to
+     the nearest new date within half a cycle. One with no date near it keeps
+     counting as money moved, under a number no date uses.
+
+     Only the current month: earlier ones keep the dates they had. */
+  function reschedulePatch(s, kind, before, after) {
+    const month = s.currentMonth;
+    if (!before || !after || !countsInDays(frequencyOf(after))) return {};
+    const near = Math.ceil(frequencyOf(after).everyDays / 2);
+    const daysOf = item => cadenceDays(item, frequencyOf(item), daysInMonthOf(month), safeYM(month));
+    const was = daysOf(before), now = daysOf(after);
+    if (was.join() === now.join()) return {};
+    const free = now.map((day, index) => ({ day, index }));
+    const take = day => {
+      const hit = free.slice().sort((a, b) => Math.abs(a.day - day) - Math.abs(b.day - day))[0];
+      if (!hit || Math.abs(hit.day - day) > near) return -1;
+      free.splice(free.indexOf(hit), 1);
+      return hit.index;
+    };
+    const keyAt = i => i === 0 ? before.id : before.id + ":" + i;
+    // Money first, so a tick gets its date before a note or a price does.
+    if (kind === "income") {
+      const target = {};
+      const log = (s.incomeLog || []).slice();
+      const slots = landingsForMonth(s, before, month);
+      slots.filter(l => l.entry).forEach(l => {
+        const paidOn = String(l.entry.date || l.date);
+        const to = take(paidOn.slice(0, 7) === month ? Number(paidOn.slice(8, 10)) : l.day);
+        target[l.index] = to;
+        const at = log.indexOf(l.entry);
+        if (at >= 0) log[at] = { ...l.entry, landingIndex: to };
+      });
+      const edits = { ...((s.incomeLandingEdits || {})[month] || {}) };
+      const moved = moveKeys(edits, was, keyAt, i => target[i] != null ? target[i] : take(was[i]));
+      return {
+        incomeLog: log,
+        incomeLandingEdits: { ...(s.incomeLandingEdits || {}), [month]: moved }
+      };
+    }
+    const target = {};
+    const paid = (s.billsPaid || {})[month] || {};
+    was.forEach((day, i) => {
+      if (!paid[keyAt(i)]) return;
+      const edit = ((s.billOccEdits || {})[month] || {})[keyAt(i)];
+      target[i] = take(edit && edit.day != null ? num(edit.day) : day);
+    });
+    const where = i => {
+      if (target[i] == null) target[i] = take(was[i]);
+      return target[i];
+    };
+    const out = {};
+    ["billsPaid", "billAmounts", "billOccEdits"].forEach(field => {
+      const map = moveKeys((s[field] || {})[month] || {}, was, keyAt, where, field === "billsPaid");
+      out[field] = { ...(s[field] || {}), [month]: map };
+    });
+    return out;
+  }
+  function moveKeys(map, was, keyAt, where, keepAll) {
+    const out = { ...map };
+    was.forEach((d, i) => { delete out[keyAt(i)]; });
+    was.forEach((d, i) => {
+      let rec = map[keyAt(i)];
+      if (rec === undefined) return;
+      const to = where(i);
+      // A moved day was a correction to a date that no longer exists.
+      if (rec && typeof rec === "object" && rec.day != null) { rec = { ...rec }; delete rec.day; }
+      if (rec && typeof rec === "object" && !Object.keys(rec).length) return;
+      if (to >= 0) out[keyAt(to)] = rec;
+      else if (keepAll) {
+        let n = i;
+        while (out[keyAt(0) + ":was" + n]) n++;
+        out[keyAt(0) + ":was" + n] = rec;
+      }
+    });
+    return out;
   }
   /* Turn one typed figure into this month's amount for every date the item
      lands on, as a patch to merge into whatever else is being saved.
@@ -1706,6 +1936,36 @@ const BudgetEngine = (() => {
     return (s.bills || []).reduce(
       (a, b) => a + billOccurrences(s, b).reduce((x, o) => x + o.amount, 0), 0);
   }
+  /* One answer to "how far through the bills are we", for every screen that
+     asks. Each used to look at a bill's first date only, so a weekly bill with
+     one week paid read as cleared with three still to go. */
+  function billProgress(s, today) {
+    const now = today || Util.todayISO();
+    const soon = isoAddDays(now, 7);
+    const out = { bills: [], paidTotal: 0, remaining: 0, cleared: 0, overdue: [], dueSoon: [] };
+    (s.bills || []).forEach(b => {
+      const occs = billOccurrences(s, b);
+      const left = occs.filter(o => !o.paid);
+      const row = {
+        bill: b, savings: b.category === "savings", occs, done: occs.length - left.length,
+        paid: occs.reduce((a, o) => a + (o.paid ? num(o.rec.amount) : 0), 0),
+        left: left.reduce((a, o) => a + o.amount, 0),
+        cleared: !left.length
+      };
+      out.bills.push(row);
+      out.paidTotal += row.paid;
+      out.remaining += row.left;
+      if (row.cleared) out.cleared++;
+      if (row.savings || !(num(b.dueDateOfMonth) > 0)) return;
+      left.forEach(o => {
+        if (o.date < now) out.overdue.push(o);
+        else if (o.date <= soon) out.dueSoon.push(o);
+      });
+    });
+    // Last month's are overdue whatever day it is.
+    out.overdue = carriedItems(s).filter(c => c.kind === "bill").concat(out.overdue);
+    return out;
+  }
   // Sum of stored bills only. Tithe is a display-only locked line and is
   // subtracted separately in safeToSpend / extraForDebt as the FIRST allocation from income.
   function totalBills(s) {
@@ -1720,19 +1980,28 @@ const BudgetEngine = (() => {
   }
   // What this month's minimum really comes to: the recorded figure, or whatever
   // was left on the debt if that is less. A $200 minimum on a debt with $40 to
-  // go asks for $40. Payments already ticked have come off the balance, so they
-  // are added back to see what the month started with.
+  // go asks for $40. Payments already made this month have come off the balance,
+  // so they are added back to see what the month started with.
   function debtMinThisMonth(s, d) {
-    return Math.min(num(d.minimumPayment), Math.max(0, num(d.balance)) + debtPaidIn(s, d.id, s.currentMonth));
+    return Math.min(num(d.minimumPayment), Math.max(0, num(d.balance)) + debtTakenOff(s, d.id, s.currentMonth));
   }
-  // What has actually been paid against a debt in a month, from the ticks that
-  // wrote a real transaction. Ticking asks how much was paid rather than
-  // assuming the minimum, so this is the amount that genuinely went out.
+  function debtPaymentsIn(s, debtId, ym) {
+    return (s.transactions || []).filter(t =>
+      t && t.categoryType === "debt" && t.categoryId === debtId && t.month === ym);
+  }
+  // What has actually been paid against a debt in a month: every payment on it,
+  // whether it came from the PAID? tick, LOG PAYMENT or an import. The lender
+  // does not care which button was pressed, so all of it counts toward the
+  // minimum. Only ticks used to, and paying a $200 minimum through LOG PAYMENT
+  // left the $200 still held back.
   function debtPaidIn(s, debtId, ym) {
-    return (s.transactions || []).reduce((a, t) => (
-      t && t.tickPay && t.categoryType === "debt" && t.categoryId === debtId && t.month === ym
-        ? a + num(t.amount) : a
-    ), 0);
+    return debtPaymentsIn(s, debtId, ym).reduce((a, t) => a + num(t.amount), 0);
+  }
+  // The part of those payments that came off the balance, which is less than
+  // the amount when a payment was bigger than the debt.
+  function debtTakenOff(s, debtId, ym) {
+    return debtPaymentsIn(s, debtId, ym)
+      .reduce((a, t) => a + num(t.debtApplied != null ? t.debtApplied : t.amount), 0);
   }
   // What a debt still asks for this month: its minimum less whatever has
   // already gone out against it, never below zero and never more than is left.
@@ -1740,12 +2009,193 @@ const BudgetEngine = (() => {
     if (num(d.balance) <= 0) return 0;
     return Math.min(num(d.balance), Math.max(0, num(d.minimumPayment) - debtPaidIn(s, d.id, ym)));
   }
-  function totalUnpaidCredit(s) {
-    const m = s.currentMonth;
-    return (s.transactions || [])
-      .filter(t => t.paymentType === "credit" && t.month === m)
-      .reduce((a, t) => a + num(t.amount), 0);
+  /* ---------- WHAT IS STILL OWED ON CARDS ----------
+     Card spending leaves checking when the card is paid, not when the month
+     turns over. This used to add up the current month and nothing else, so on
+     the 1st everything spent in the month before stopped being owed, and a
+     payment never reduced it, so paying a $1,200 card took $1,200 out of the
+     balance and left the same $1,200 still held back.
+
+     So purchases stay owed until something pays them. What pays them:
+       - a payment on the debt the card is linked to, which clears the oldest
+         spending first and only spending from its own date or earlier
+       - a "credit:<card>" record in billsPaid, for a card linked to no debt
+
+     creditFrom is the month this began for the household. Older months were
+     never tracked this way and are not dug up. */
+  function creditTrackedFrom(s) {
+    const from = String(s.creditFrom || "");
+    return VALID_YM.test(from) && from < s.currentMonth ? from : s.currentMonth;
   }
+  // The debt a card's payments go to, whichever side of the link recorded it.
+  function cardDebt(s, cardId) {
+    if (!cardId) return null;
+    const card = (s.creditCards || []).find(c => c && c.id === cardId);
+    return (card && card.debtId && (s.debts || []).find(d => d && d.id === card.debtId)) ||
+      (s.debts || []).find(d => d && d.cardId === cardId) || null;
+  }
+  // Records of card spending paid off by hand carry this key, one per payment.
+  function creditKey(cardId) { return "credit:" + (cardId || "none"); }
+  function isCreditKey(k) { return String(k).indexOf("credit:") === 0; }
+  // Unpaid spending as { cardId, month, amount }, oldest first.
+  function openCredit(s) {
+    const from = creditTrackedFrom(s), to = s.currentMonth;
+    const inRange = m => m >= from && m <= to;
+    const accounts = new Map();
+    const account = cardId => {
+      const debt = cardDebt(s, cardId);
+      const id = debt ? "debt:" + debt.id : "card:" + (cardId || "");
+      if (!accounts.has(id)) accounts.set(id, { debtId: debt ? debt.id : null, moves: [], byHand: 0 });
+      return accounts.get(id);
+    };
+    (s.transactions || []).forEach(t => {
+      if (!t || t.paymentType !== "credit" || !inRange(t.month)) return;
+      account(t.cardId || "").moves.push({
+        date: String(t.date || t.month + "-01"), order: 0, amount: num(t.amount), cardId: t.cardId || "", month: t.month
+      });
+    });
+    accounts.forEach(acc => {
+      if (!acc.debtId) return;
+      (s.transactions || []).forEach(t => {
+        if (!t || t.categoryType !== "debt" || t.categoryId !== acc.debtId || !inRange(t.month)) return;
+        // After the day's purchases, so a card bought on and paid off on the
+        // same day reads as paid.
+        acc.moves.push({ date: String(t.date || t.month + "-01"), order: 1, amount: num(t.amount), pays: true });
+      });
+    });
+    Object.keys(s.billsPaid || {}).filter(inRange).forEach(m => {
+      const forMonth = s.billsPaid[m] || {};
+      Object.keys(forMonth).filter(isCreditKey).forEach(k => {
+        const rec = forMonth[k];
+        if (!rec || !rec.paid) return;
+        const cardId = k.split(":")[1];
+        account(cardId === "none" ? "" : cardId).byHand += num(rec.amount);
+      });
+    });
+    const out = [];
+    accounts.forEach(acc => {
+      const open = [];
+      const settle = amount => {
+        while (amount > 0.004 && open.length) {
+          const cut = Math.min(amount, open[0].amount);
+          open[0].amount = cents(open[0].amount - cut);
+          amount = cents(amount - cut);
+          if (open[0].amount <= 0) open.shift();
+        }
+      };
+      acc.moves.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.order - b.order));
+      acc.moves.forEach(mv => {
+        if (mv.pays) settle(mv.amount);
+        else if (mv.amount > 0) open.push({ cardId: mv.cardId, month: mv.month, amount: cents(mv.amount) });
+        else settle(-mv.amount);
+      });
+      settle(acc.byHand);
+      open.forEach(o => out.push(o));
+    });
+    return out;
+  }
+  function totalUnpaidCredit(s) {
+    return cents(openCredit(s).reduce((a, o) => a + o.amount, 0));
+  }
+  // The same money one row per card: { cardId, label, amount, debt, oldest }.
+  function unpaidCreditByCard(s) {
+    const byCard = new Map();
+    openCredit(s).forEach(o => {
+      const cur = byCard.get(o.cardId) || {
+        cardId: o.cardId, label: creditCardLabel(s, o.cardId), amount: 0,
+        debt: cardDebt(s, o.cardId), oldest: o.month
+      };
+      cur.amount = cents(cur.amount + o.amount);
+      if (o.month < cur.oldest) cur.oldest = o.month;
+      byCard.set(o.cardId, cur);
+    });
+    return Array.from(byCard.values());
+  }
+
+  /* ---------- WHAT LAST MONTH LEFT UNPAID ----------
+     Turning over the month used to drop anything unticked, so $1,000 owed on
+     the 31st was simply gone on the 1st and Safe To Spend rose by all of it.
+
+     When a month closes, its unpaid bills are written down in
+     carryOver[month].bills with the amount and date they had, and stay owed
+     until ticked. Written down rather than worked out again later, because the
+     bills list moves on: one added in September never fell due in August, and a
+     price rise in September does not change what August came to.
+
+     Tithe is stored as the rate alone. What is owed is that rate on what was
+     actually received, less what was given, so a paycheck logged late still
+     counts and one that never came owes nothing.
+
+     Savings are not carried. A transfer that did not happen is money still in
+     the account, not a debt. Nor are debt minimums: a missed one is still in
+     the balance, and the next month asks again. */
+  function monthEndCarry(s, ym) {
+    const bills = {};
+    (s.bills || []).forEach(b => {
+      if (b.category === "savings") return;
+      billOccurrences(s, b, ym).forEach(o => {
+        if (o.paid || o.amount <= 0) return;
+        bills[o.key] = { billId: b.id, label: String(b.label || "BILL"), amount: cents(o.amount), date: o.date };
+      });
+    });
+    return { bills, tithePercent: titheEnabled(s) ? tithePercent(s) : 0 };
+  }
+  // Still owed from closed months, oldest first. `id` is what a tick on one of
+  // these carries: the month it belongs to, then its key in that month.
+  function carriedItems(s) {
+    const out = [];
+    const all = s.carryOver || {};
+    Object.keys(all).filter(m => VALID_YM.test(m) && m < s.currentMonth).sort().forEach(m => {
+      const paid = (s.billsPaid || {})[m] || {};
+      const bills = (all[m] || {}).bills || {};
+      const live = [];
+      Object.keys(bills).forEach(key => {
+        const b = bills[key];
+        // Deleting a bill takes what it still asked for with it, as it does for
+        // the current month.
+        if (!b || (paid[key] && paid[key].paid) || !(s.bills || []).some(x => x && x.id === b.billId)) return;
+        live.push({ id: m + "|" + key, month: m, key, kind: "bill", billId: b.billId, label: b.label, amount: num(b.amount), date: b.date });
+      });
+      live.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0)).forEach(x => out.push(x));
+      const rate = num((all[m] || {}).tithePercent);
+      if (rate > 0 && titheEnabled(s)) {
+        const received = (s.incomeLog || []).filter(e => e && e.month === m && e.tithe !== false)
+          .reduce((a, e) => a + num(e.amount), 0);
+        // "Not owed" on a carried tithe is stored as the amount let go of.
+        const waived = Object.keys(paid).filter(isLateTitheKey).reduce((a, k) => a + num((paid[k] || {}).waived), 0);
+        const owed = cents(received * rate / 100 - tithePaidTotal(s, m) - waived);
+        if (owed > 0) {
+          out.push({
+            id: m + "|tithe:late", month: m, key: "tithe:late", kind: "tithe", billId: "tithe",
+            label: "TITHE", amount: owed, date: isoOf(m, 31)
+          });
+        }
+      }
+    });
+    return out;
+  }
+  // Carried items ticked off this month, so a wrong tick can be taken back.
+  function carriedSettled(s) {
+    const out = [];
+    const all = s.billsPaid || {};
+    Object.keys(all).filter(m => m < s.currentMonth).sort().forEach(m => {
+      Object.keys(all[m] || {}).forEach(key => {
+        const rec = all[m][key];
+        if (!rec || !rec.paid || rec.settledIn !== s.currentMonth) return;
+        const was = (((s.carryOver || {})[m] || {}).bills || {})[key] || {};
+        const tithe = isTitheKey(key);
+        out.push({
+          id: m + "|" + key, month: m, key, kind: tithe ? "tithe" : "bill", billId: tithe ? "tithe" : was.billId,
+          label: tithe ? "TITHE" : (was.label || "BILL"), amount: num(rec.amount), date: was.date || isoOf(m, 31), rec
+        });
+      });
+    });
+    return out;
+  }
+  function carriedTotal(s, kind) {
+    return carriedItems(s).reduce((a, c) => a + (!kind || c.kind === kind ? c.amount : 0), 0);
+  }
+
   /* ---------- BANK BALANCE ANCHOR ----------
      Safe To Spend used to be derived purely from flows: received income minus
      obligations. That could never see money the app was not told about, so it
@@ -1866,7 +2316,7 @@ const BudgetEngine = (() => {
   // from tithePaidIn (where the lump-wins rule lives) and is clamped.
   function unpaidTithe(s) {
     if (!titheEnabled(s)) return 0;
-    return Math.max(0, tithe(s) - tithePaidIn(s, s.currentMonth));
+    return Math.max(0, cents(titheDue(s) - tithePaidIn(s, s.currentMonth)));
   }
   // Ticking a debt minimum writes a real debit transaction, so a paid minimum
   // has already come out of the balance and must not be reserved on top.
@@ -1880,14 +2330,18 @@ const BudgetEngine = (() => {
     return (s.debts || []).reduce((a, d) => a + debtMinStillDue(s, d, s.currentMonth), 0);
   }
   function unpaidObligations(s) {
-    return unpaidBillsTotal(s) + unpaidTithe(s) + unpaidDebtMins(s);
+    return unpaidBillsTotal(s) + unpaidTithe(s) + unpaidDebtMins(s) + carriedTotal(s);
   }
 
   // Expected income that has not landed yet. Shown beside the balance so "what
   // is here" and "what is still coming" stay visibly separate instead of being
   // blended into one optimistic figure.
+  // Pay days with nothing logged against them, each at what it is expected to
+  // bring. Taking everything received off the month's total let a $1,000 side
+  // job cancel $1,000 of a paycheck that was still on its way.
   function incomeStillExpected(s) {
-    return Math.max(0, totalIncome(s) - receivedIncome(s));
+    return cents((s.income || []).reduce((a, i) => a + (num(i.amount) <= 0 ? 0
+      : landingsForMonth(s, i, s.currentMonth).reduce((x, l) => x + (l.entry ? 0 : l.amount), 0)), 0));
   }
 
   /* ---------- THE CASH-FLOW WALK ----------
@@ -1963,39 +2417,32 @@ const BudgetEngine = (() => {
      is next month's statement. Cards carry no due day of their own, so it
      comes from the debt the card is linked to. */
   function creditDueDay(s, cardId) {
-    if (!cardId) return 0;
-    const card = (s.creditCards || []).find(c => c && c.id === cardId);
-    let debt = card && card.debtId ? (s.debts || []).find(d => d && d.id === card.debtId) : null;
-    if (!debt) debt = (s.debts || []).find(d => d && d.cardId === cardId);
+    const debt = cardDebt(s, cardId);
     return debt ? num(debt.dueDateOfMonth) : 0;
   }
   function creditCardLabel(s, cardId) {
     const c = cardId ? (s.creditCards || []).find(x => x && x.id === cardId) : null;
     return c && c.label ? String(c.label) : "UNPAID CREDIT";
   }
-  // Unpaid credit grouped by card, each dated to when that card takes it. With
-  // no known due day it falls to the 1st of next month — the earliest a
-  // statement covering this month's spending could realistically be due, so an
-  // unlinked card is still treated conservatively.
+  // Unpaid credit grouped by card and month, each dated to when that card takes
+  // it: the month after it was spent. Spending from a closed month whose due day
+  // has passed is owed now, and the walk puts it on today like any late bill.
+  // With no known due day it falls to the 1st, the earliest a statement covering
+  // that spending could realistically be due, so an unlinked card is still
+  // treated conservatively.
   function creditDueEvents(s) {
-    const m = s.currentMonth;
-    const nextYm = Util.nextMonthYM(m);
-    const byCard = new Map();
-    (s.transactions || []).forEach(t => {
-      if (!t || t.paymentType !== "credit" || t.month !== m) return;
-      const key = t.cardId || "";
-      byCard.set(key, (byCard.get(key) || 0) + num(t.amount));
+    const groups = new Map();
+    openCredit(s).forEach(o => {
+      const key = o.month + "|" + o.cardId;
+      const cur = groups.get(key) || { cardId: o.cardId, month: o.month, amount: 0 };
+      cur.amount = cents(cur.amount + o.amount);
+      groups.set(key, cur);
     });
-    const out = [];
-    byCard.forEach((amount, cardId) => {
-      if (amount <= 0) return;
-      out.push({
-        amount,
-        label: cardId ? creditCardLabel(s, cardId) : "UNPAID CREDIT",
-        date: isoOf(nextYm, creditDueDay(s, cardId) || 1)
-      });
-    });
-    return out;
+    return Array.from(groups.values()).filter(g => g.amount > 0).map(g => ({
+      amount: g.amount,
+      label: creditCardLabel(s, g.cardId),
+      date: isoOf(Util.nextMonthYM(g.month), creditDueDay(s, g.cardId) || 1)
+    }));
   }
 
   /* The next pay date on the CALENDAR, whether or not that paycheck has been
@@ -2074,6 +2521,14 @@ const BudgetEngine = (() => {
     // What each debt still has on it as the walk pays it down, so the last
     // payment is only for what remains and a debt that finishes this month is
     // not charged again next month.
+    // Bills still owed from a closed month: overdue, so owed now.
+    carriedItems(s).forEach(c => {
+      if (c.kind === "bill") out(c.date, -c.amount, c.label + " " + Util.fmtMonthShort(c.month).slice(0, 3), "bill");
+      // Tithe on money that has already come in and gone; it waits for the next
+      // pay day like any other tithe with no pay day left to take it from.
+      else pendingTithe += c.amount;
+    });
+
     const debtLeft = {};
     (s.debts || []).forEach(d => { debtLeft[d.id] = num(d.balance); });
 
@@ -2127,8 +2582,12 @@ const BudgetEngine = (() => {
         if (ym === s.currentMonth) {
           const owed = Math.max(0, unpaidTithe(s));
           if (owed > 0 && base > 0) {
-            landed.forEach(l => {
-              const cut = owed * (l.amount / base);
+            // In whole cents, with the last pay day taking the remainder, so
+            // the pieces come to exactly what is owed.
+            let left = owed;
+            landed.forEach((l, i) => {
+              const cut = i === landed.length - 1 ? left : cents(owed * (l.amount / base));
+              left = cents(left - cut);
               if (cut > 0) add(l.date, TITHE, -cut, "TITHE", "tithe");
             });
           } else if (owed > 0) {
@@ -2139,19 +2598,19 @@ const BudgetEngine = (() => {
             // in one go. It goes on the next pay day in view instead, which is
             // when it would actually be given, and only falls back to today
             // when no pay day is coming at all.
-            pendingTithe = owed;
+            pendingTithe += owed;
           }
         } else {
           const rate = tithePercent(s) / 100;
           landed.forEach(l => {
-            const cut = l.amount * rate;
+            const cut = cents(l.amount * rate);
             if (cut > 0) add(l.date, TITHE, -cut, "TITHE", "tithe");
           });
         }
       }
     });
 
-    // Tithe owed on income already received, with no pay day left this month
+    // Tithe owed on income already received, with no pay day left in its month
     // to take it from: it rides on the next pay day in view, whichever month
     // that falls in, and only lands on today if none is coming.
     if (pendingTithe > 0) {
@@ -2376,7 +2835,9 @@ const BudgetEngine = (() => {
   // last week but never ticked lands its whole amount on the number now.
   function noteLateBills(s) {
     const startISO = walkStartISO(s);
-    const late = [];
+    const late = carriedItems(s).filter(c => c.kind === "bill").map(c => ({
+      id: c.id, label: c.label + " " + Util.fmtMonthShort(c.month).slice(0, 3), amount: c.amount
+    }));
     (s.bills || []).forEach(b => {
       billOccurrences(s, b).forEach(o => {
         if (o.paid || o.amount <= 0) return;
@@ -2664,16 +3125,18 @@ const BudgetEngine = (() => {
   // Average monthly debt payment over the last few COMPLETE months. The month
   // in progress is left out: it is half-finished and would drag the average
   // down every time, making the forecast worse the earlier in the month you
-  // looked at it.
+  // looked at it. A month with no payment counts as zero; skipping those made
+  // $900 in February and $300 in July read as $600 a month.
   function observedDebtPace(s, monthsBack) {
     const byMonth = debtPaymentsByMonth(s);
-    const months = Object.keys(byMonth)
-      .filter(m => m < s.currentMonth)
-      .sort()
-      .slice(-(monthsBack || 3));
-    if (!months.length) return null;
+    const first = Object.keys(byMonth).filter(m => VALID_YM.test(m) && m < s.currentMonth).sort()[0];
+    if (!first) return null;
+    const months = [];
+    for (let m = Util.prevMonthYM(s.currentMonth); m >= first && months.length < (monthsBack || 3); m = Util.prevMonthYM(m)) {
+      months.unshift(m);
+    }
     return {
-      perMonth: months.reduce((a, m) => a + byMonth[m], 0) / months.length,
+      perMonth: months.reduce((a, m) => a + num(byMonth[m]), 0) / months.length,
       months: months.length,
       from: months[0],
       to: months[months.length - 1]
@@ -2699,6 +3162,29 @@ const BudgetEngine = (() => {
     return {
       basis: "observed", perMonth, extra: Math.max(0, perMonth - mins), mins,
       months: seen.months, from: seen.from, to: seen.to
+    };
+  }
+  /* What to hand DebtEngine.project so it describes the pace above.
+
+     Somebody paying $630 a month goes on paying $630 as their card minimums
+     shrink. Handing over only the part above the minimums let the total shrink
+     with them, and put the finish 17 months late. So the total is held, unless
+     the minimums are all that is being paid.
+
+     Payments already made this month go too. They are off the balance, so
+     without them the projection paid this month twice and the date moved a
+     month closer every time a payment was ticked. */
+  function debtProjectionBasis(s) {
+    const pace = debtPace(s);
+    const paid = {}, takenOff = {};
+    (s.debts || []).forEach(d => {
+      const p = debtPaidIn(s, d.id, s.currentMonth);
+      if (p > 0) { paid[d.id] = p; takenOff[d.id] = debtTakenOff(s, d.id, s.currentMonth); }
+    });
+    return {
+      startMonth: s.currentMonth, strategy: debtStrategy(s),
+      holdTotal: pace.extra > 0 ? pace.perMonth : 0,
+      paidThisMonth: paid, takenOffThisMonth: takenOff
     };
   }
   function categorySpent(s, id) {
@@ -2771,7 +3257,7 @@ const BudgetEngine = (() => {
       const already = categoryFunded(s, c.id);
       return {
         id: c.id, label: c.label, target, already,
-        add: Math.max(0, Math.round(target * share) - already)
+        add: Math.max(0, cents(cents(target * share) - already))
       };
     });
   }
@@ -2840,6 +3326,7 @@ const BudgetEngine = (() => {
     const cur = s && s.currentMonth;
     if (!cur || !real || real <= cur) return null;
     const mr = Object.assign({}, s.monthlyRollover || {});
+    const carry = Object.assign({}, s.carryOver || {});
     let m = cur;
     // Bounded so a corrupt currentMonth can never spin here.
     for (let guard = 0; m < real && guard < 600; guard++) {
@@ -2850,9 +3337,14 @@ const BudgetEngine = (() => {
         if (remaining > 0) rollovers[c.id] = Math.round(remaining * 100) / 100;
       });
       mr[next] = rollovers;
+      carry[m] = monthEndCarry(s, m);
       m = next;
     }
-    return { monthlyRollover: mr, currentMonth: real };
+    const patch = { monthlyRollover: mr, carryOver: carry, currentMonth: real };
+    // The first month to close under this rule is the first whose card spending
+    // stays owed. Set once and never moved.
+    if (!VALID_YM.test(String(s.creditFrom || ""))) patch.creditFrom = cur;
+    return patch;
   }
   function personSpent(s, person) {
     const m = s.currentMonth;
@@ -2932,10 +3424,13 @@ const BudgetEngine = (() => {
     INCOME_FREQUENCIES, incomeFrequency, incomeMonthlyAmount, incomeByDate, incomeLandings,
     landingsForMonth, incomeLandingKey, landingForKey,
     billsSubtotal, totalBills, totalDebtMins, debtMinThisMonth, monthAmountPatch,
-    billsPaidWithoutTxns, paycheckLogged, billKeyForPayment,
+    billsPaidWithoutTxns, paycheckLogged,
     BILL_FREQUENCIES, billFrequency, billOccurrences, billOccurrenceKey, billOccurrenceFor,
     totalUnpaidCredit, safeToSpend, tightestPoint, spendingBudgetedTotal, totalBudgeted, extraForDebt,
-    debtPaymentsByMonth, observedDebtPace, debtPace,
+    debtPaymentsByMonth, observedDebtPace, debtPace, debtProjectionBasis, debtPaidIn, debtMinStillDue,
+    unpaidCreditByCard, creditKey, isCreditKey, carriedItems, carriedSettled, carriedTotal, monthEndCarry,
+    isRealDate, needsNextDate, nextDateFor, withNextDate, reschedulePatch, landingIndexFor, countsInDays,
+    billProgress, titheDue, firstDayIn, billSlotForPayment,
     latestAnchor, hasAnchor, isAfterAnchor, projectedBalance, billPaymentsSinceAnchor,
     unpaidBillsTotal, unpaidTithe, unpaidDebtMins, unpaidObligations, incomeStillExpected,
     remainingMonthEvents, horizonEvents, cashFlowOutlook, monthEndBalance, overdueIncome, daysInMonthOf,
@@ -3003,7 +3498,10 @@ const DebtEngine = (() => {
         revolving: isRevolving(d),
         // The percentage this minimum represents today, carried forward as the
         // balance falls. Guarded so a zero balance can't produce nonsense.
-        minPct: balance > 0 ? min / balance : 0
+        minPct: balance > 0 ? min / balance : 0,
+        // Never asks for more than the minimum that was entered: a $15 minimum
+        // is $15, and a debt with none asks for nothing.
+        floor: Math.min(MIN_FLOOR, min)
       };
     }).filter(d => d.balance > 0)
       .sort((a, b) => strat === "avalanche"
@@ -3015,7 +3513,7 @@ const DebtEngine = (() => {
   function minimumDue(d, decliningMinimums) {
     if (d.balance <= 0) return 0;
     const asked = (decliningMinimums && d.revolving)
-      ? Math.max(MIN_FLOOR, d.balance * d.minPct)
+      ? Math.max(d.floor, d.balance * d.minPct)
       : d.min;
     return Math.min(asked, d.balance);
   }
@@ -3023,6 +3521,10 @@ const DebtEngine = (() => {
   /* The projection.
        extraPerMonth  — on top of every minimum, every month
        extraOnce      — a single lump in the first month
+       holdTotal      — keep the whole monthly payment at this however far the
+                        card minimums fall; extraPerMonth goes on top of it
+       paidThisMonth  — { debtId: amount } already paid in startMonth, and
+       takenOffThisMonth, what those payments took off each balance
        decliningMinimums — model card minimums as a percentage (default on)
      Returns months, the payoff month per debt, the debt-free month, the total
      interest that will be paid getting there, and — when the minimums cannot
@@ -3033,15 +3535,21 @@ const DebtEngine = (() => {
       payoffByDebt: {}, debtFreeDate: null, months: 0, order: [],
       totalInterest: 0, totalPaid: 0, neverPaysOff: false, stuck: [], startBalance: 0
     };
-    const sim = prepare(debtsInput, o.strategy);
+    // Wound back to the start of the month, so a payment already made is played
+    // through as part of it rather than on top of it.
+    const paid = o.paidThisMonth || {}, takenOff = o.takenOffThisMonth || paid;
+    const sim = prepare((debtsInput || []).map(d => (Number(d.balance) || 0) > 0 && takenOff[d.id]
+      ? { ...d, balance: Number(d.balance) + takenOff[d.id] } : d), o.strategy);
     if (!sim.length) return empty;
+    let paidAlready = Object.keys(paid).reduce((a, id) => a + (Number(paid[id]) || 0), 0);
+    const holdTotal = Math.max(0, Number(o.holdTotal) || 0);
 
     const declining = o.decliningMinimums !== false;
     const extraPerMonth = Math.max(0, Number(o.extraPerMonth) || 0);
     let oneOff = Math.max(0, Number(o.extraOnce) || 0);
 
     const order = sim.map(d => d.id);
-    const startBalance = sim.reduce((a, d) => a + d.balance, 0);
+    const startBalance = sim.reduce((a, d) => a + d.balance - (takenOff[d.id] || 0), 0);
     const payoff = {};
     let [year, month] = (o.startMonth || Util.currentMonthYM()).split("-").map(Number);
     let cascaded = 0, totalInterest = 0, totalPaid = 0, iter = 0;
@@ -3054,16 +3562,24 @@ const DebtEngine = (() => {
         d.balance += charge;
         totalInterest += charge;
       }
-      // 2. Minimums.
+      // 2. Minimums, less whatever has gone out against each one already.
+      let minimums = 0;
       for (const d of sim) {
-        const due = minimumDue(d, declining);
+        const off = iter === 0 ? (takenOff[d.id] || 0) : 0;
+        const asked = minimumDue(d, declining);
+        d.balance -= off;
+        const due = Math.min(d.balance, Math.max(0, asked - (iter === 0 ? (Number(paid[d.id]) || 0) : 0)));
         d.balance = Math.max(0, d.balance - due);
         totalPaid += due;
+        minimums += due;
       }
       // 3. Extra, the freed-up minimums of anything already cleared, and any
       //    one-off, all aimed down the strategy order.
-      let pot = extraPerMonth + cascaded + oneOff;
+      let pot = oneOff + (holdTotal > 0
+        ? Math.max(0, holdTotal + extraPerMonth - minimums - paidAlready)
+        : extraPerMonth + cascaded);
       oneOff = 0;
+      paidAlready = 0;
       for (const d of sim) {
         if (d.balance <= 0 || pot <= 0) continue;
         const applied = Math.min(pot, d.balance);
@@ -3306,6 +3822,12 @@ function buildDefaultData(mode, names, withExamples, titheOn) {
     // instead of Thursday — and `note` records why the amount is what it is,
     // which for anything billed by the hour is the hours.
     billOccEdits: {},
+
+    // What each closed month left unpaid, written as the month turns:
+    // carryOver[month] = { bills: { key: { billId, label, amount, date } },
+    // tithePercent }. See BudgetEngine.monthEndCarry. creditFrom, added at the
+    // first month change, is the month card spending began to stay owed.
+    carryOver: {},
     // Dated observations of what the checking account actually held:
     // { id, date, amount, createdAt, source }. A list rather than a single
     // field so re-anchoring mid-month is the same operation as anchoring on
@@ -3496,8 +4018,13 @@ const ImportEngine = (() => {
     options = options || {};
     const today = options.today || new Date();
     const refYear = options.refYear || today.getFullYear();
-    const rawLines = String(text || "").split(/\r?\n/);
-    const lines = rawLines.map(l => l.replace(/\s+/g, " ").trim()).filter(l => l && /\d/.test(l));
+    // Screenshots are joined with a form feed, so each line knows which one it
+    // came from. That is what tells an overlap from two real purchases.
+    const lines = [];
+    String(text || "").split("\f").forEach((page, part) => page.split(/\r?\n/).forEach(raw => {
+      const line = raw.replace(/\s+/g, " ").trim();
+      if (line && /\d/.test(line)) lines.push({ line, part });
+    }));
     const emptyStruct = { hasDates: false, hasBalance: false, linesPerTxn: 1, datePos: "start", amountPos: "first", detected: 0 };
     if (!lines.length) return { items: [], structure: emptyStruct };
 
@@ -3510,10 +4037,11 @@ const ImportEngine = (() => {
        and one purchase becomes two transactions: the real amount and a
        phantom zero. Filtered here, such a line has no amounts at all and is
        read as what it is — more of the description above it. */
-    const lineData = lines.map(l => {
+    const lineData = lines.map(({ line: l, part }) => {
       const all = findAmounts(l);
       return {
         line: l,
+        part,
         date: findDate(l, refYear, today),
         amounts: all.filter(a => Math.abs(a.value) >= 0.005),
         // Kept so the description can be cleaned of them. A stray "$0.00" left
@@ -3629,6 +4157,7 @@ const ImportEngine = (() => {
 
       items.push({
         date: dEntry.date.iso, amount: txnAmt, description: desc, runningBalance,
+        part: dEntry.part,
         // Detected here as well as in the date-heading layout. Without it, a
         // statement that carries a date on every row would import pending
         // charges as though they had posted — no PENDING tag, and nothing for
@@ -3767,6 +4296,7 @@ const ImportEngine = (() => {
           amount: chosen.value,
           description: desc,
           runningBalance,
+          part: g.lines[0].part,
           // Not posted yet: the amount can still change, the balance shown is
           // a placeholder, and it will arrive again for real once it clears.
           pending: /\bPENDING\b/i.test(desc)
@@ -3914,6 +4444,62 @@ const ImportEngine = (() => {
     return false;
   }
 
+  /* The same check against a list each stored purchase can answer for once.
+     Two $5 coffees on one day are two rows on the statement; with one of them
+     already logged, only one of the two is a repeat. */
+  function takeExactDupe(cand, pool) {
+    const at = pool.findIndex(t => isExactDupe(cand, [t]));
+    if (at < 0) return false;
+    pool.splice(at, 1);
+    return true;
+  }
+
+  /* Which rows of ONE import are the same row read twice. Rows were only ever
+     checked against what was already stored, so two overlapping screenshots
+     wrote every purchase in the overlap twice.
+
+     Identical rows are not always a repeat: two coffees at the same place on
+     the same day look exactly alike. So:
+       - a running balance settles it. The same balance after the same amount is
+         the same row; a different balance is a different purchase.
+       - between screenshots, whatever one of them shows most often is how many
+         there were. Two in one screenshot are two; one in each is an overlap.
+       - pasted text has no pages to go by, so a second copy is held back.
+       - a CSV export lists each row once, so identical rows are real.
+     A row held back is shown and can be un-skipped, never dropped silently. */
+  function repeatedRows(items, source) {
+    const list = items || [];
+    const flags = list.map(() => false);
+    const groups = new Map();
+    list.forEach((it, i) => {
+      const key = it.date + "|" + Math.round(Number(it.amount) * 100) + "|" + normalizeDescForCompare(it.description);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(i);
+    });
+    const balance = i => {
+      const it = list[i];
+      return !it.pending && it.runningBalance != null && isFinite(it.runningBalance)
+        ? Math.round(it.runningBalance * 100) : null;
+    };
+    groups.forEach(rows => {
+      if (rows.length < 2) return;
+      if (rows.every(i => balance(i) != null)) {
+        const seen = new Set();
+        rows.forEach(i => { if (seen.has(balance(i))) flags[i] = true; seen.add(balance(i)); });
+        return;
+      }
+      if (source === "csv") return;
+      let real = 1;
+      if (source === "shot") {
+        const perPart = {};
+        rows.forEach(i => { const p = list[i].part || 0; perPart[p] = (perPart[p] || 0) + 1; });
+        real = Math.max(...Object.keys(perPart).map(p => perPart[p]));
+      }
+      rows.slice(real).forEach(i => { flags[i] = true; });
+    });
+    return flags;
+  }
+
   // Tier 2: same amount, |date delta| within tolerance, only vs source:"manual".
   //
   // Debt payments get a wider window. Tier 1 can't catch them — it compares the
@@ -3949,6 +4535,45 @@ const ImportEngine = (() => {
     const m = Math.floor(a.length / 2);
     return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
   }
+  /* How often a run of dates repeats, as the fields a budget item needs. The
+     wizard used to save everything as once a month, so a $2,000 fortnightly
+     paycheck went in as $2,000 a month.
+
+     Fortnightly and twice a month both arrive about fifteen days apart. What
+     separates them is the weekday: every other Friday is always a Friday, and
+     the 1st and the 15th are not. */
+  function cadenceOf(dates) {
+    const days = Array.from(new Set(dates)).sort()
+      .map(d => Math.round(Date.parse(d + "T00:00:00Z") / 86400000)).filter(isFinite);
+    const iso = n => new Date(n * 86400000).toISOString().slice(0, 10);
+    const gap = median(days.slice(1).map((d, i) => d - days[i]));
+    // The latest date on the beat most of them keep, so one paycheck moved by a
+    // holiday does not shift every date after it.
+    const onBeat = every => {
+      const count = {};
+      days.forEach(d => { count[d % every] = (count[d % every] || 0) + 1; });
+      const beat = Object.keys(count).sort((a, b) => count[b] - count[a])[0];
+      return { share: count[beat] / days.length, last: iso(days.filter(d => String(d % every) === beat).pop()) };
+    };
+    if (days.length >= 4 && gap >= 6 && gap <= 8 && onBeat(7).share >= 0.6) {
+      return { frequency: "weekly", nextDate: onBeat(7).last };
+    }
+    if (days.length >= 3 && gap >= 12 && gap <= 18) {
+      if (gap <= 16 && onBeat(14).share >= 0.7) return { frequency: "biweekly", nextDate: onBeat(14).last };
+      const inMonth = days.map(d => Number(iso(d).slice(8, 10)));
+      // Split at the widest gap between days of the month, so a pay day that
+      // slides between the 30th and the 1st stays with its own kind.
+      const early = inMonth.filter(d => d >= 4 && d <= 19), late = inMonth.filter(d => d < 4 || d > 19);
+      if (early.length && late.length && Math.abs(early.length - late.length) <= 2) {
+        const second = Math.round(median(late.map(d => d < 4 ? d + 31 : d)));
+        return {
+          frequency: "semimonthly", dueDateOfMonth: Math.round(median(early)),
+          secondDay: second > 31 ? second - 31 : second
+        };
+      }
+    }
+    return { frequency: "monthly" };
+  }
   function detectRecurring(items, opts) {
     opts = opts || {};
     const negIsPurchase = opts.negativeIsPurchase !== false;
@@ -3968,6 +4593,7 @@ const ImportEngine = (() => {
       groups[bucket].rows.push({
         amt: Math.abs(signed),
         day: Number(String(it.date).slice(8, 10)) || 0,
+        date: String(it.date),
         month: String(it.date).slice(0, 7)
       });
     }
@@ -4013,6 +4639,7 @@ const ImportEngine = (() => {
             // Pre-ticked in the wizard only when it looks unambiguous.
             confident: monthCount >= Math.min(3, spanMonths) && spread <= 0.15
           };
+          Object.assign(prop, cadenceOf(cl.map(r => r.date)));
           if (g.isDeposit) income.push(prop); else bills.push(prop);
         } else if (!g.isDeposit) {
           cl.forEach(r => { oneOffTotal += r.amt; });
@@ -4033,7 +4660,7 @@ const ImportEngine = (() => {
     csvParse, parseAmountCell, textParse, closingBalanceOf, balanceChainScore,
     computePasteFingerprint, computeCsvFingerprint,
     normalizeMerchantKey, normalizeDescForCompare, cleanDescription,
-    isExactDupe, findFuzzyMatch,
+    isExactDupe, takeExactDupe, repeatedRows, findFuzzyMatch,
     detectRecurring, median
   };
 })();
@@ -4238,8 +4865,9 @@ const UI = (() => {
   // { mode: "ask" | "custom", amount, error }. Transient UI only; the tick's
   // real state lives in the logged transaction.
   const minPayPrompts = {};
-  // billId -> the transaction we think is this bill's payment, awaiting a yes/no.
-  // { txnId, note, amount, date, billLabel }
+  // Tick id (see tickTarget) -> the question it raised, awaiting an answer.
+  // { mode: "link", txnId, note, amount, date, label }: is this its payment?
+  // { mode: "date", date, amount, label, error }: when did the money leave?
   const billLinkPrompts = {};
 
   // Post-import notice — shown on the LOG screen after a batch commits.
@@ -5390,7 +6018,7 @@ const UI = (() => {
     const credit = BudgetEngine.totalUnpaidCredit(s);
     const received = BudgetEngine.receivedIncome(s);
     const expectedIncome = BudgetEngine.totalIncome(s);
-    const titheExpected = BudgetEngine.tithe(s);
+    const titheExpected = BudgetEngine.titheDue(s);
     const titheReceived = BudgetEngine.titheOnReceived(s);
     const heroDanger = safe < 0 ? "danger" : "";
     const tightDanger = tight < 0 ? "danger" : "";
@@ -5432,40 +6060,28 @@ const UI = (() => {
     }
 
     // Bills due or overdue (was Log-only).
-    const dayInfo = BudgetEngine.monthDayInfo(s);
-    const paidThisMonth = (s.billsPaid || {})[s.currentMonth] || {};
     // Savings transfers live in s.bills alongside real bills, but this line
-    // counts BILLS — a savings pot you haven't funded yet isn't overdue in the
+    // counts BILLS: a savings pot you haven't funded yet isn't overdue in the
     // sense of "someone is waiting to be paid", and the BILLS tab already keeps
     // the two on separate sub-tabs.
-    const unpaidBills = (s.bills || []).filter(b => {
-      if (b.category === "savings") return false;
-      if (paidThisMonth[b.id] && paidThisMonth[b.id].paid) return false;
-      return (Number(b.dueDateOfMonth) || 0) > 0;
-    });
-    const overdueBills = unpaidBills.filter(b => Number(b.dueDateOfMonth) < dayInfo.day);
-    const dueSoonBills = unpaidBills.filter(b => {
-      const d = Number(b.dueDateOfMonth);
-      return d >= dayInfo.day && d <= dayInfo.day + 7;
-    });
+    const progress = BudgetEngine.billProgress(s);
+    const overdueBills = progress.overdue, dueSoonBills = progress.dueSoon;
     const sumOf = (arr) => arr.reduce((a, b) => a + (Number(b.amount) || 0), 0);
     const dueSoonHtml = (overdueBills.length || dueSoonBills.length) ? `
-      <div class="sub-label ${overdueBills.length ? "text-danger" : ""}" style="margin-top:8px;" data-learn="UNPAID BILLS THAT ARE PAST THEIR DUE DAY, OR COMING UP IN THE NEXT SEVEN DAYS. TICK THEM OFF ON THE BILLS TAB AND THEY DISAPPEAR FROM HERE.">${
+      <div class="sub-label ${overdueBills.length ? "text-danger" : ""}" style="margin-top:8px;" data-learn="UNPAID BILLS THAT ARE PAST THEIR DUE DAY, INCLUDING ANY LEFT FROM LAST MONTH, OR COMING UP IN THE NEXT SEVEN DAYS. TICK THEM OFF ON THE BILLS TAB AND THEY DISAPPEAR FROM HERE.">${
         overdueBills.length
-          ? `${overdueBills.length} BILL${overdueBills.length===1?"":"S"} OVERDUE · ${Util.esc(Util.fmtMoney(sumOf(overdueBills),0))}${dueSoonBills.length ? ` · ${dueSoonBills.length} DUE IN 7 DAYS` : ""}`
-          : `${dueSoonBills.length} BILL${dueSoonBills.length===1?"":"S"} DUE IN 7 DAYS · ${Util.esc(Util.fmtMoney(sumOf(dueSoonBills),0))}`
+          ? `${overdueBills.length} BILL${overdueBills.length===1?"":"S"} OVERDUE · ${Util.esc(Util.fmtExact(sumOf(overdueBills)))}${dueSoonBills.length ? ` · ${dueSoonBills.length} DUE IN 7 DAYS` : ""}`
+          : `${dueSoonBills.length} BILL${dueSoonBills.length===1?"":"S"} DUE IN 7 DAYS · ${Util.esc(Util.fmtExact(sumOf(dueSoonBills)))}`
       }</div>` : "";
 
     // Savings get their own line rather than sharing the bills one. An unfunded
-    // pot isn't late in the way an unpaid bill is, so it reads as progress —
-    // how many are set aside and what's still to go — in green rather than red.
-    const savingsAll = (s.bills || []).filter(b => b.category === "savings");
-    const savingsDone = savingsAll.filter(b => paidThisMonth[b.id] && paidThisMonth[b.id].paid);
-    const savingsLeft = savingsAll
-      .filter(b => !(paidThisMonth[b.id] && paidThisMonth[b.id].paid))
-      .reduce((a, b) => a + (Number(b.amount) || 0), 0);
+    // pot isn't late in the way an unpaid bill is, so it reads as progress,
+    // how many are set aside and what's still to go, in green rather than red.
+    const savingsAll = progress.bills.filter(r => r.savings);
+    const savingsDone = savingsAll.filter(r => r.cleared);
+    const savingsLeft = savingsAll.reduce((a, r) => a + r.left, 0);
     const savingsHtml = savingsAll.length ? `
-      <div class="sub-label text-success" style="margin-top:8px;" data-learn="HOW MANY OF YOUR SAVINGS TRANSFERS YOU'VE SET ASIDE THIS MONTH, AND WHAT'S LEFT TO GO. TICK THEM OFF ON THE SAVINGS TAB. UNTIL YOU DO, THE AMOUNT IS HELD BACK OUT OF SAFE TO SPEND."><span class="stat-val">${savingsDone.length}/${savingsAll.length}</span> <span class="stat-lbl">SAVINGS ALLOCATED</span>${savingsLeft > 0 ? ` <span class="stat-lbl">·</span> <span class="stat-val">${Util.esc(Util.fmtMoney(savingsLeft, 0))}</span> <span class="stat-lbl">LEFT</span>` : ``}</div>` : "";
+      <div class="sub-label text-success" style="margin-top:8px;" data-learn="HOW MANY OF YOUR SAVINGS TRANSFERS YOU'VE SET ASIDE THIS MONTH, AND WHAT'S LEFT TO GO. TICK THEM OFF ON THE SAVINGS TAB. UNTIL YOU DO, THE AMOUNT IS HELD BACK OUT OF SAFE TO SPEND."><span class="stat-val">${savingsDone.length}/${savingsAll.length}</span> <span class="stat-lbl">SAVINGS ALLOCATED</span>${savingsLeft > 0 ? ` <span class="stat-lbl">·</span> <span class="stat-val">${Util.esc(Util.fmtExact(savingsLeft))}</span> <span class="stat-lbl">LEFT</span>` : ``}</div>` : "";
 
     // Balance lines. IN THE ACCOUNT is the anchor carried forward by everything
     // logged since; STILL EXPECTED is income that hasn't landed. They're kept
@@ -5531,8 +6147,8 @@ const UI = (() => {
         ${limeExpanded ? `
         ${outlookHtml}
         <div class="sub-label" style="margin-top:8px;" data-learn="HOW MUCH OF YOUR EXPECTED INCOME HAS ACTUALLY ARRIVED THIS MONTH. MARK INCOME AS RECEIVED ON THE LOG INCOME TAB."><span class="stat-lbl">RECEIVED</span> <span class="stat-val">${Util.esc(Util.fmtMoney(received, 0))}</span> <span class="stat-lbl">OF</span> <span class="stat-val">${Util.esc(Util.fmtMoney(expectedIncome, 0))}</span> <span class="stat-lbl">EXPECTED</span></div>
-        ${BudgetEngine.titheEnabled(s) ? `<div class="sub-label" style="margin-top:8px;" data-learn="HOW MUCH OF YOUR TITHE HAS BEEN SET ASIDE SO FAR, BASED ON INCOME MARKED RECEIVED THIS MONTH, OF THE FULL TITHE EXPECTED ON YOUR TOTAL EXPECTED INCOME."><span class="stat-lbl">TITHED</span> <span class="stat-val">${Util.esc(Util.fmtMoney(titheReceived, 0))}</span> <span class="stat-lbl">OF</span> <span class="stat-val">${Util.esc(Util.fmtMoney(titheExpected, 0))}</span></div>` : ""}
-        <div class="sub-label" style="margin-top:8px;" data-learn="TOTAL BUDGETED = TITHE + BILLS + DEBT MINIMUMS + SPENDING BUDGETS, FOR YOUR FULL EXPECTED MONTH, SO IT DOESN'T MOVE AS PAYCHECKS LAND. ON CREDIT = TOTAL OF THIS MONTH'S CREDIT TRANSACTIONS THAT AREN'T PAID OFF YET."><span class="stat-val">${Util.esc(Util.fmtMoney(budgeted, 0))}</span> <span class="stat-lbl">BUDGETED ·</span> <span class="stat-val">${Util.esc(Util.fmtMoney(credit, 0))}</span> <span class="stat-lbl">ON CREDIT</span></div>
+        ${BudgetEngine.titheEnabled(s) ? `<div class="sub-label" style="margin-top:8px;" data-learn="HOW MUCH OF YOUR TITHE HAS BEEN SET ASIDE SO FAR, BASED ON INCOME MARKED RECEIVED THIS MONTH, OF THE FULL TITHE ON EVERY PAY DAY THIS MONTH."><span class="stat-lbl">TITHED</span> <span class="stat-val">${Util.esc(Util.fmtMoney(titheReceived, 0))}</span> <span class="stat-lbl">OF</span> <span class="stat-val">${Util.esc(Util.fmtMoney(titheExpected, 0))}</span></div>` : ""}
+        <div class="sub-label" style="margin-top:8px;" data-learn="TOTAL BUDGETED = TITHE + BILLS + DEBT MINIMUMS + SPENDING BUDGETS, FOR YOUR FULL EXPECTED MONTH, SO IT DOESN'T MOVE AS PAYCHECKS LAND. ON CREDIT = CARD SPENDING THAT HASN'T BEEN PAID OFF YET, WHICHEVER MONTH IT WAS IN."><span class="stat-val">${Util.esc(Util.fmtMoney(budgeted, 0))}</span> <span class="stat-lbl">BUDGETED ·</span> <span class="stat-val">${Util.esc(Util.fmtMoney(credit, 0))}</span> <span class="stat-lbl">ON CREDIT</span></div>
         ${peopleHtml}
         ${dueSoonHtml}
         ${savingsHtml}
@@ -5593,6 +6209,17 @@ const UI = (() => {
     root.querySelectorAll("[data-action=open-funding]").forEach(el => {
       el.addEventListener("click", () => openFundingForm(s));
     });
+    root.querySelectorAll("[data-action=credit-log-payment]").forEach(el => {
+      el.addEventListener("click", () => {
+        debtPayForms[el.dataset.id] = { open: true, amount: "", person: "JOINT", note: "", error: "" };
+        currentTab = "debts";
+        render();
+      });
+    });
+    root.querySelectorAll("[data-action=credit-paid]").forEach(el => {
+      el.addEventListener("click", () => toggleBillPaid(s, el.dataset.id));
+    });
+    bindTickPromptEvents(s);
   }
 
   // The month-rollover nudge now lives in the shared lime block, so its handler
@@ -5804,6 +6431,7 @@ const UI = (() => {
           const showActual = !multi && entry && Math.abs(actual - expected) >= 0.01;
           const freq = BudgetEngine.incomeFrequency(i);
           const day = Number(i.dueDateOfMonth) || 0;
+          const titheShare = BudgetEngine.titheLandings(s).filter(l => l.incomeId === i.id).reduce((a, l) => a + l.share, 0);
           const monthly = BudgetEngine.incomeMonthlyAmount(i);
           const showMonthly = freq.id !== "monthly";
           /* Each pay day, its own amount, its own day, its own tick. Received
@@ -5822,7 +6450,7 @@ const UI = (() => {
                   ${l.note ? `<div class="meta">${Util.esc(l.note)}</div>` : ""}
                   ${differs ? `<div class="meta">RECEIVED ${Util.esc(Util.fmtMoney(got, 2))}</div>` : ""}
                 </div>
-                <div class="inc-amt">${Util.esc(Util.fmtMoney(l.amount, 0))}${l.overridden ? `<span style="opacity:0.75;"> ·THIS MO</span>` : ""}</div>
+                <div class="inc-amt">${Util.esc(Util.fmtExact(l.amount))}${l.overridden ? `<span style="opacity:0.75;"> ·THIS MO</span>` : ""}</div>
                 <button class="txn-check ${l.entry ? "checked" : ""}" data-action="inc-toggle" data-id="${Util.esc(i.id)}" data-idx="${l.index}" aria-label="RECEIVED ON ${Util.esc(Util.fmtDateShort(l.date))}" data-learn="MARK THIS ONE PAY DAY AS RECEIVED. EACH PAY DAY IS TRACKED SEPARATELY, SO TICKING THIS ONE LEAVES THE OTHERS ALONE. SAFE TO SPEND STOPS WAITING ON THIS PAYCHECK AND COUNTS IT AS MONEY YOU HAVE."></button>
               </div>
               <div style="margin-top:-4px;padding-left:18px;">
@@ -5834,7 +6462,7 @@ const UI = (() => {
             <div class="inc-row">
               <div>
                 <div class="inc-label">${Util.esc(i.label)}</div>
-                <div class="meta" data-learn="HOW OFTEN THIS SOURCE PAYS, AND WHICH DAY OF THE MONTH IT LANDS. PAY DAY ORDERS THIS LIST AND DRIVES THE SAFE TO SPEND FORECAST.">${Util.esc(freq.label)}${day ? ` · DAY ${day}` : ""}${showMonthly ? ` · ${Util.esc(Util.fmtMoney(monthly, 0))}/MO` : ""}</div>
+                <div class="meta" data-learn="HOW OFTEN THIS SOURCE PAYS, AND WHICH DAY OF THE MONTH IT LANDS. PAY DAY ORDERS THIS LIST AND DRIVES THE SAFE TO SPEND FORECAST.">${Util.esc(freq.label)}${day ? ` · ${Util.esc(whenLabel(i))}` : ""}${showMonthly ? ` · ${Util.esc(Util.fmtMoney(monthly, 0))}/MO` : ""}</div>
                 ${showActual ? `<div class="meta">RECEIVED ${Util.esc(Util.fmtMoney(actual, 2))}</div>` : ""}
               </div>
               <div>
@@ -5853,22 +6481,25 @@ const UI = (() => {
                       way on every source whether you wanted it or not. */""}
                 <div class="inc-amt">${
                   multi
-                    ? `<button class="link" style="padding:0;min-height:auto;text-decoration:none;border-bottom:1px solid rgba(26,58,140,0.4);font-size:15px;font-weight:400;letter-spacing:inherit;" data-action="edit-item" data-kind="income" data-id="${Util.esc(i.id)}" aria-expanded="${editStates["income_" + i.id] ? "true" : "false"}" data-learn="WHAT THIS SOURCE BRINGS IN THIS MONTH, ADDED UP ACROSS ITS PAY DAYS. TAP IT TO EDIT THE SOURCE — ITS NAME, HOW OFTEN IT PAYS, AND WHAT A NORMAL PAY DAY BRINGS. TO CHANGE ONE PARTICULAR PAY DAY, OPEN THE ROW AND EDIT THAT DATE INSTEAD.">${Util.esc(Util.fmtMoney(landings.reduce((a, l) => a + l.amount, 0), 0))}</button>`
+                    ? `<button class="link" style="padding:0;min-height:auto;text-decoration:none;border-bottom:1px solid rgba(26,58,140,0.4);font-size:15px;font-weight:400;letter-spacing:inherit;" data-action="edit-item" data-kind="income" data-id="${Util.esc(i.id)}" aria-expanded="${editStates["income_" + i.id] ? "true" : "false"}" data-learn="WHAT THIS SOURCE BRINGS IN THIS MONTH, ADDED UP ACROSS ITS PAY DAYS. TAP IT TO EDIT THE SOURCE — ITS NAME, HOW OFTEN IT PAYS, AND WHAT A NORMAL PAY DAY BRINGS. TO CHANGE ONE PARTICULAR PAY DAY, OPEN THE ROW AND EDIT THAT DATE INSTEAD.">${Util.esc(Util.fmtExact(landings.reduce((a, l) => a + l.amount, 0)))}</button>`
                     : (incExpEdit && incExpEdit.id === i.id)
                       ? `<input class="wiz-amt" id="inc-exp-input" data-action="inc-exp-input" data-id="${Util.esc(i.id)}" inputmode="decimal" value="${Util.esc(incExpEdit.value)}" aria-label="EXPECTED AMOUNT">`
-                      : `<button class="link" style="padding:0;min-height:auto;text-decoration:none;border-bottom:1px solid rgba(26,58,140,0.4);font-size:15px;font-weight:400;letter-spacing:inherit;" data-action="inc-exp-edit" data-id="${Util.esc(i.id)}" data-learn="TAP TO CHANGE WHAT YOU EXPECT FROM THIS SOURCE. IT SAVES WHEN YOU PRESS ENTER OR TAP AWAY. IT ONLY MOVES THE EXPECTED FIGURE; IF THIS SOURCE IS ALREADY MARKED CLEARED, THE AMOUNT YOU ACTUALLY RECEIVED IS LEFT ALONE.">${Util.esc(Util.fmtMoney(expected, 0))}</button>`
+                      : `<button class="link" style="padding:0;min-height:auto;text-decoration:none;border-bottom:1px solid rgba(26,58,140,0.4);font-size:15px;font-weight:400;letter-spacing:inherit;" data-action="inc-exp-edit" data-id="${Util.esc(i.id)}" data-learn="TAP TO CHANGE WHAT YOU EXPECT FROM THIS SOURCE. IT SAVES WHEN YOU PRESS ENTER OR TAP AWAY. IT ONLY MOVES THE EXPECTED FIGURE; IF THIS SOURCE IS ALREADY MARKED CLEARED, THE AMOUNT YOU ACTUALLY RECEIVED IS LEFT ALONE.">${Util.esc(Util.fmtExact(expected))}</button>`
                 }</div>
-                ${BudgetEngine.titheEnabled(s) ? `<button class="link" style="padding:0;min-height:auto;display:block;font-size:11px;opacity:0.75;text-align:right;" data-action="goto-tithe-bill" data-learn="THIS SOURCE'S SHARE OF YOUR TITHE, ON WHAT IT ADDS UP TO IN A MONTH. TAP TO SEE IT ON THE BILLS TAB, WHERE THE RATE IS EDITABLE.">(TITHE: ${Util.esc(Util.fmtMoney(monthly * BudgetEngine.tithePercent(s) / 100, 2))})</button>` : ""}
+                ${BudgetEngine.titheEnabled(s) ? `<button class="link" style="padding:0;min-height:auto;display:block;font-size:11px;opacity:0.75;text-align:right;" data-action="goto-tithe-bill" data-learn="THE TITHE ON WHAT THIS SOURCE BRINGS IN THIS MONTH. TAP TO SEE IT ON THE BILLS TAB, WHERE THE RATE IS EDITABLE.">(TITHE: ${Util.esc(Util.fmtMoney(titheShare, 2))})</button>` : ""}
               </div>
               ${multi
                 ? `<button class="inc-chev ${open ? "open" : ""}${clearedCount === landings.length ? " all-clear" : ""}" data-action="inc-expand" data-id="${Util.esc(i.id)}" aria-expanded="${open ? "true" : "false"}" aria-label="${clearedCount} OF ${landings.length} PAY DAYS CLEARED · ${open ? "COLLAPSE" : "EXPAND"}" data-learn="THIS SOURCE PAYS MORE THAN ONCE A MONTH, SO ONE CHECKBOX COULDN'T SAY WHICH PAYCHECK HAD ARRIVED. THE COUNT IS HOW MANY OF THIS MONTH'S PAY DAYS HAVE LANDED; OPEN IT FOR A ROW PER PAY DAY, EACH WITH ITS OWN TICK.">${clearedCount}/${landings.length} <span class="arrow">⌄</span></button>`
-                : `<button class="txn-check ${entry ? "checked" : ""}" data-action="inc-toggle" data-id="${Util.esc(i.id)}" data-idx="0" aria-label="CLEARED" data-learn="MARK THIS INCOME AS RECEIVED FOR THIS MONTH. CHECKING IT RAISES SAFE TO SPEND BY THE AMOUNT MINUS YOUR TITHE PERCENTAGE. UNCHECKING UNDOES IT EXACTLY."></button>`}
+                : !landings.length
+                ? `<div class="meta" style="text-align:center;">NONE THIS MONTH</div>`
+                : `<button class="txn-check ${entry ? "checked" : ""}" data-action="inc-toggle" data-id="${Util.esc(i.id)}" data-idx="${landings[0].index}" aria-label="CLEARED" data-learn="MARK THIS INCOME AS RECEIVED FOR THIS MONTH. CHECKING IT RAISES SAFE TO SPEND BY THE AMOUNT MINUS YOUR TITHE PERCENTAGE. UNCHECKING UNDOES IT EXACTLY."></button>`}
             </div>
             ${multi ? "" : `
               <div style="margin-top:-4px;">
                 <button class="link" style="padding:0;min-height:auto;font-size:11px;letter-spacing:0.14em;" data-action="edit-item" data-kind="income" data-id="${Util.esc(i.id)}" data-learn="EDIT THIS INCOME SOURCE'S NAME, EXPECTED AMOUNT, OR DUE DAY. IT'S THE SAME RECORD SETTINGS EDITS, SO CHANGES SHOW IN BOTH PLACES.">EDIT →</button>
               </div>
             `}
+            ${nextDateLinkHtml("income", i)}
             ${editStates["income_" + i.id]
               ? renderEditForm("income", i, "month",
                   multi ? null : (landings[0] ? landings[0].amount : null), logMonth)
@@ -5914,7 +6545,7 @@ const UI = (() => {
           ${addForms.income ? renderAddForm("income") : `<button class="link" data-action="show-add" data-kind="income" data-learn="ADD AN EXPECTED INCOME SOURCE. IT'S THE SAME LIST SETTINGS KEEPS, SO IT SHOWS UP IN BOTH PLACES.">* ADD INCOME →</button>`}
         </div>
         <div class="sub-label" style="margin-top:16px;">RECEIVED ${Util.esc(Util.fmtMoney(received, 0))} OF ${Util.esc(Util.fmtMoney(expectedIncome, 0))} EXPECTED</div>
-        ${BudgetEngine.titheEnabled(s) ? `<div class="sub-label" style="margin-top:4px;">TITHED ${Util.esc(Util.fmtMoney(BudgetEngine.titheOnReceived(s), 0))} OF ${Util.esc(Util.fmtMoney(BudgetEngine.tithe(s), 0))}</div>` : ""}
+        ${BudgetEngine.titheEnabled(s) ? `<div class="sub-label" style="margin-top:4px;">TITHED ${Util.esc(Util.fmtMoney(BudgetEngine.titheOnReceived(s), 0))} OF ${Util.esc(Util.fmtMoney(BudgetEngine.titheDue(s), 0))}</div>` : ""}
       </div>`;
 
     return `
@@ -6014,6 +6645,21 @@ const UI = (() => {
   function expectedThisMonth(s, src) {
     const landing = BudgetEngine.landingsForMonth(s, src, s.currentMonth)[0];
     return landing && landing.overridden ? landing.amount : (Number(src.amount) || 0);
+  }
+  // When an item lands, in the few characters a row has for it.
+  function whenLabel(item, dayWord) {
+    const next = BudgetEngine.nextDateFor(item, Util.todayISO());
+    if (next) return "NEXT " + Util.fmtDateShort(next);
+    const day = Number(item.dueDateOfMonth) || 1;
+    const second = item.frequency === "semimonthly" ? (Number(item.secondDay) || (day <= 16 ? day + 15 : day - 15)) : 0;
+    return (dayWord || "DAY") + " " + day + (second ? " AND " + second : "");
+  }
+  // Weekly and fortnightly items saved before real dates existed are still
+  // counted from a day of the month, which is a guess. This asks for the date.
+  function nextDateLinkHtml(kind, item) {
+    if (!BudgetEngine.needsNextDate(item) || editStates[kind + "_" + item.id]) return "";
+    return `
+      <button class="link text-danger" style="font-size:11px;letter-spacing:0.14em;" data-action="edit-item" data-kind="${kind}" data-id="${Util.esc(item.id)}" data-learn="THIS ONE LANDS EVERY WEEK OR EVERY TWO WEEKS, AND CLEAR DOESN'T KNOW WHICH ONES. ENTER THE NEXT DATE ONCE AND EVERY DATE AFTER IT IS COUNTED FROM THAT.">SET THE NEXT DATE →</button>`;
   }
   async function commitIncomeExpected(s) {
     if (!incExpEdit) return;
@@ -6763,13 +7409,14 @@ const UI = (() => {
     if (edCategoryType === "bill") {
       const targetBill = (s.bills || []).find(b => b.id === edCategoryId);
       if (targetBill) {
-        const monthYM = String(updated.date || "").slice(0, 7) || s.currentMonth;
-        const allPaid = { ...(s.billsPaid || {}) };
-        const forMonth = { ...(allPaid[monthYM] || {}) };
-        const existing = forMonth[targetBill.id];
-        // Don't stomp a record that already points at a different payment.
-        if (!existing || !existing.paid || existing.txnId === updated.id || !existing.txnId) {
-          forMonth[targetBill.id] = {
+        // The date this payment is for, not always the bill's first one of the
+        // month: filing the third week's payment used to tick the first week.
+        const slot = BudgetEngine.billSlotForPayment(s, targetBill.id, updated.date || Util.todayISO(), updated.id, true);
+        if (slot) {
+          const allPaid = { ...(s.billsPaid || {}) };
+          const forMonth = { ...(allPaid[slot.month] || {}) };
+          const existing = forMonth[slot.key];
+          forMonth[slot.key] = {
             paid: true,
             paidDate: updated.date || Util.todayISO(),
             amount: Math.round((Number(updated.amount) || 0) * 100) / 100,
@@ -6777,7 +7424,7 @@ const UI = (() => {
             source: "manual",
             txnId: updated.id
           };
-          allPaid[monthYM] = forMonth;
+          allPaid[slot.month] = forMonth;
           patch.billsPaid = allPaid;
         }
         const bkey = old.merchantKey || ImportEngine.normalizeMerchantKey(old.note || updated.note || "");
@@ -7387,29 +8034,27 @@ const UI = (() => {
     const covered = cashCover >= unpaid;
     const shortfall = unpaid - cashCover;
 
-    // Per-card breakdown of unpaid credit this month.
-    // Transactions whose card was deleted (or that never had one) fall into "CREDIT".
-    const cards = s.creditCards || [];
-    const cardTotals = new Map();
-    let untagged = 0;
-    (s.transactions || []).forEach(t => {
-      if (t.paymentType !== "credit" || t.month !== s.currentMonth) return;
-      const amt = Number(t.amount) || 0;
-      const label = cardLabelFor(s, t.cardId);
-      if (label) cardTotals.set(label, (cardTotals.get(label) || 0) + amt);
-      else untagged += amt;
-    });
-    const cardRowsHtml = (cards.length || untagged > 0) ? (() => {
-      const rows = [];
-      cards.forEach(c => {
-        const v = cardTotals.get(c.label) || 0;
-        const linkedDebt = c.debtId ? (s.debts||[]).find(d => d.id === c.debtId) : null;
-        const debtSuffix = linkedDebt ? ` (DEBT: ${Util.fmtMoney(Number(linkedDebt.balance)||0,0)})` : "";
-        rows.push(`<div class="sub-label" style="margin-top:4px;">${Util.esc(c.label)}: ${Util.esc(Util.fmtMoney(v,0))}${Util.esc(debtSuffix)}</div>`);
-      });
-      if (untagged > 0) rows.push(`<div class="sub-label" style="margin-top:4px;">CREDIT: ${Util.esc(Util.fmtMoney(untagged,0))}</div>`);
-      return rows.join("");
-    })() : "";
+    // One row per card with what is still unpaid on it. Purchases whose card was
+    // deleted, or that never had one, fall into "CREDIT".
+    const owedByCard = BudgetEngine.unpaidCreditByCard(s);
+    const cardIds = (s.creditCards || []).map(c => c.id);
+    const cardRows = cardIds.map(id => owedByCard.find(o => o.cardId === id) || {
+      cardId: id, label: cardLabelFor(s, id), amount: 0,
+      debt: (s.debts || []).find(d => d.id === ((s.creditCards || []).find(c => c.id === id) || {}).debtId) || null
+    }).concat(owedByCard.filter(o => cardIds.indexOf(o.cardId) < 0)
+      .map(o => ({ ...o, label: o.cardId ? o.label : "CREDIT" })));
+    const paidByHand = (s.billsPaid || {})[s.currentMonth] || {};
+    const cardRowsHtml = cardRows.map(o => {
+      const id = BudgetEngine.creditKey(o.cardId);
+      const undo = Object.keys(paidByHand).filter(k => (k + ":").indexOf(id + ":") === 0 && paidByHand[k] && paidByHand[k].paid);
+      return `
+            <div class="sub-label" style="margin-top:4px;">${Util.esc(o.label || "CREDIT")}: ${Util.esc(Util.fmtExact(o.amount))}${o.debt ? ` (DEBT: ${Util.esc(Util.fmtMoney(Number(o.debt.balance) || 0, 0))})` : ""}${
+              o.amount <= 0 ? "" : o.debt
+                ? ` <button class="link" data-action="credit-log-payment" data-id="${Util.esc(o.debt.id)}" data-learn="LOG A PAYMENT ON THE DEBT THIS CARD IS LINKED TO. IT CLEARS THE CARD'S LOGGED SPENDING FIRST, OLDEST FIRST.">LOG PAYMENT →</button>`
+                : ` <button class="link" data-action="credit-paid" data-id="${Util.esc(id)}" data-learn="MARK THIS CARD'S SPENDING AS PAID OFF. THE MONEY COMES OUT OF YOUR TRACKED BALANCE AND STOPS BEING HELD BACK.">PAID IT →</button>`}</div>
+            ${undo.map(k => `<div class="meta">PAID ${Util.esc(Util.fmtExact(paidByHand[k].amount))} ON ${Util.esc(Util.fmtDateShort(paidByHand[k].paidDate))} · <button class="link" data-action="credit-paid" data-id="undo|${Util.esc(s.currentMonth)}|${Util.esc(k)}" data-learn="TAKE THIS CARD PAYMENT BACK. THE SPENDING IT CLEARED IS OWED AGAIN.">× UNDO</button></div>`).join("")}
+            ${renderTickPrompt(s, id)}`;
+    }).join("");
 
     return `
         <section class="section terracotta" data-learn="TOTAL DEBT SUMMARY. SUM OF EVERY DEBT'S BALANCE. TARGETING SHOWS WHICH DEBT GETS THE EXTRA PAYMENT NEXT UNDER YOUR CHOSEN PAYOFF ORDER.">
@@ -7429,10 +8074,10 @@ const UI = (() => {
           <div style="margin-top:24px;">${catRows}${uncatRow}</div>
         </section>
 
-        <section class="section lavender" data-learn="CREDIT THIS MONTH. UNPAID = SUM OF CREDIT TRANSACTIONS NOT YET PAID OFF. SHORTFALL WARNS WHEN CHECKING CAN'T COVER IT.">
-          <div class="section-label">→ CREDIT THIS MONTH</div>
-          <div class="sub-label" style="margin-top:12px;" data-learn="TOTAL CREDIT TRANSACTIONS THIS MONTH THAT HAVEN'T BEEN PAID OFF.">UNPAID: ${Util.esc(Util.fmtMoney(unpaid,0))}</div>
-          ${cardRowsHtml ? `<div style="margin-top:12px;" data-learn="PER-CARD BREAKDOWN OF UNPAID CREDIT THIS MONTH. IF A CARD IS LINKED TO A DEBT, THE DEBT BALANCE SHOWS IN PARENTHESES.">${cardRowsHtml}</div>` : ""}
+        <section class="section lavender" data-learn="CARD SPENDING. UNPAID = EVERY CREDIT PURCHASE NOT YET PAID OFF, INCLUDING ANY FROM LAST MONTH. SHORTFALL WARNS WHEN CHECKING CAN'T COVER IT.">
+          <div class="section-label">→ CARD SPENDING</div>
+          <div class="sub-label" style="margin-top:12px;" data-learn="TOTAL CREDIT PURCHASES THAT HAVEN'T BEEN PAID OFF.">UNPAID: ${Util.esc(Util.fmtExact(unpaid))}</div>
+          ${cardRowsHtml ? `<div style="margin-top:12px;" data-learn="PER-CARD BREAKDOWN OF UNPAID CREDIT. IF A CARD IS LINKED TO A DEBT, THE DEBT BALANCE SHOWS IN PARENTHESES.">${cardRowsHtml}</div>` : ""}
           ${covered ? "" : `
           <div class="sub-label text-danger" style="margin-top:12px;" data-learn="SHORTFALL MEANS CHECKING CAN'T FULLY COVER YOUR UNPAID CREDIT; YOU'LL CARRY A BALANCE.">
             ← SHORTFALL: ${Util.esc(Util.fmtMoney(shortfall,0))}
@@ -7466,11 +8111,7 @@ const UI = (() => {
     const todayDay = Number(Util.todayISO().slice(8, 10)) || 0;
     const sameMonth = Util.todayISO().slice(0, 7) === month;
 
-    const paidTotal = bills.reduce((a, b) => {
-      const rec = paidMap[b.id];
-      return a + (rec && rec.paid ? (Number(rec.amount) || 0) : 0);
-    }, 0);
-    const paidCount = bills.filter(b => paidMap[b.id] && paidMap[b.id].paid).length;
+    const progress = BudgetEngine.billProgress(s);
     const expectedTotal = BudgetEngine.totalBills(s);
 
     // Tithe rides along as the first row of the BILLS list — same idea as the
@@ -7479,7 +8120,7 @@ const UI = (() => {
     // income) instead of a record that could drift from it. Fully absent from
     // the list (not just zeroed) while the Settings on/off switch is off.
     const titheOn = BudgetEngine.titheEnabled(s);
-    const titheAmt = BudgetEngine.tithe(s);
+    const titheAmt = titheOn ? BudgetEngine.titheDue(s) : 0;
     const titheRec = paidMap["tithe"];
     const titheIsPaid = titheOn && !!(titheRec && titheRec.paid);
     const titheFromImport = titheIsPaid && titheRec.source === "import";
@@ -7489,7 +8130,8 @@ const UI = (() => {
     // checkbox it always had.
     const titheLandingsList = titheOn ? BudgetEngine.titheLandings(s) : [];
     const titheMulti = titheLandingsList.length > 1;
-    const titheDone = titheLandingsList.filter(l =>
+    // A pay day that owes nothing (logged with TITHE? off) is not one to tick.
+    const titheDone = titheLandingsList.filter(l => l.share <= 0 ||
       !!(BudgetEngine.titheLandingRecord(s, l, paidMap).rec || {}).paid).length;
     // The lump checkmark means "the whole thing, given in one go" and wins
     // outright so a paid lump plus some ticked pay days never double counts;
@@ -7498,9 +8140,12 @@ const UI = (() => {
     // when only this screen knew it the balance math subtracted the same
     // giving twice and took the difference off Safe To Spend.
     const titheEffectivePaid = titheOn ? BudgetEngine.tithePaidIn(s, s.currentMonth) : 0;
-    const titheFullyCleared = titheOn && (titheIsPaid ||
-      (titheLandingsList.length > 0 && titheDone === titheLandingsList.length));
-    const titheClearedCount = titheIsPaid ? titheLandingsList.length : titheDone;
+    // A lump covers the month only if it was enough. One given before a side job
+    // came in leaves the rest owing, and says so.
+    const titheShort = titheIsPaid ? Math.max(0, titheAmt - titheEffectivePaid) : 0;
+    const titheFullyCleared = titheOn && (titheIsPaid ? titheShort < 0.005
+      : (titheLandingsList.length > 0 && titheDone === titheLandingsList.length));
+    const titheClearedCount = titheIsPaid && titheFullyCleared ? titheLandingsList.length : titheDone;
 
     const titheSubRowsHtml = (titheOn && titheMulti && titheExpanded) ? `
       <div class="inc-sub">
@@ -7519,7 +8164,8 @@ const UI = (() => {
           </div>
           <div class="inc-amt">${Util.esc(Util.fmtMoney(l.share, 2))}</div>
           <button class="txn-check ${subPaid ? "checked" : ""}" data-action="bill-toggle" data-id="${Util.esc(found.key)}" aria-label="TITHE GIVEN ON ${Util.esc(l.label)} ${Util.esc(Util.fmtDateShort(l.date))}" data-learn="MARK THIS ONE PAY DAY'S SHARE OF YOUR TITHE AS GIVEN. EACH PAY DAY IS TRACKED SEPARATELY, SO TICKING THIS ONE LEAVES THE OTHERS ALONE. THE SHARES ADD UP TO THE TOTAL ON THE ROW ABOVE."></button>
-        </div>`;
+        </div>
+        ${renderTickPrompt(s, found.key)}`;
       }).join("")}` : "";
 
     const titheRowHtml = titheOn ? `
@@ -7527,9 +8173,10 @@ const UI = (() => {
         <div>
           <div class="inc-label">TITHE</div>
           ${titheFromImport ? `<div class="meta">PAID ${Util.esc(Util.fmtMoney(Number(titheRec.amount)||0, 2))} ON ${Util.esc(Util.fmtDateShort(titheRec.paidDate))} · FROM IMPORT</div>` : ""}
+          ${titheShort >= 0.005 ? `<div class="meta text-danger">GAVE ${Util.esc(Util.fmtExact(titheEffectivePaid))} OF ${Util.esc(Util.fmtExact(titheAmt))}</div>` : ""}
         </div>
         <div class="inc-amt">
-          ${Util.esc(Util.fmtMoney(titheAmt, 0))}
+          ${Util.esc(Util.fmtExact(titheAmt))}
           <span style="opacity:0.75;">${BudgetEngine.tithePercent(s)}%</span>
         </div>
         ${titheMulti
@@ -7540,6 +8187,7 @@ const UI = (() => {
         <button class="link" style="padding:0;min-height:auto;font-size:11px;letter-spacing:0.14em;" data-action="edit-tithe" data-learn="EDIT YOUR TITHE RATE. IT'S THE SAME RATE SETTINGS EDITS, SO CHANGES SHOW IN BOTH PLACES.">EDIT →</button>
       </div>
       ${titheEdit.open ? renderTitheEditForm() : ""}
+      ${renderTickPrompt(s, "tithe")}
       ${titheSubRowsHtml}` : "";
 
     /* An amount that can be corrected in place. A bill is a recurring charge,
@@ -7553,7 +8201,7 @@ const UI = (() => {
         <div class="inc-amt">
           ${editing
             ? `<input class="wiz-amt" id="bill-amt-input" data-action="bill-amt-input" data-key="${Util.esc(occ.key)}" inputmode="decimal" value="${Util.esc(billAmtEdit.value)}" aria-label="AMOUNT THIS MONTH">`
-            : `<button class="link" style="padding:0;min-height:auto;text-decoration:none;border-bottom:1px solid rgba(26,58,140,0.4);font-size:15px;font-weight:400;letter-spacing:inherit;" data-action="bill-amt-edit" data-key="${Util.esc(occ.key)}" data-learn="TAP TO CHANGE WHAT THIS ONE COSTS THIS MONTH. USE IT WHEN A USAGE-BASED BILL COMES IN HIGHER OR LOWER THAN USUAL. IT ONLY AFFECTS THIS MONTH; THE BILL'S NORMAL AMOUNT IS UNCHANGED.">${Util.esc(Util.fmtMoney(occ.amount, 0))}</button>`}
+            : `<button class="link" style="padding:0;min-height:auto;text-decoration:none;border-bottom:1px solid rgba(26,58,140,0.4);font-size:15px;font-weight:400;letter-spacing:inherit;" data-action="bill-amt-edit" data-key="${Util.esc(occ.key)}" data-learn="TAP TO CHANGE WHAT THIS ONE COSTS THIS MONTH. USE IT WHEN A USAGE-BASED BILL COMES IN HIGHER OR LOWER THAN USUAL. IT ONLY AFFECTS THIS MONTH; THE BILL'S NORMAL AMOUNT IS UNCHANGED.">${Util.esc(Util.fmtExact(occ.amount))}</button>`}
           ${occ.overridden ? `<span style="opacity:0.75;">·THIS MO</span>` : ""}
           ${/* Sub-rows carry their own date in the label, so the DUE badge is
                 noise there — it is passed null and skipped. */""}
@@ -7604,10 +8252,13 @@ const UI = (() => {
           <div style="margin-top:-4px;padding-left:18px;">
             <button class="link" style="padding:0;min-height:auto;font-size:11px;letter-spacing:0.14em;" data-action="occ-edit" data-key="${Util.esc(o.key)}" data-learn="EDIT THIS ONE LANDING ON ITS OWN — WHAT IT CAME TO, THE DAY IT ACTUALLY LANDED ON, AND A NOTE FOR WHY. USE IT FOR ANYTHING BILLED BY THE HOUR, WHERE EVERY WEEK IS A DIFFERENT FIGURE. NOTHING HERE TOUCHES THE OTHER DATES OR THE BILL ITSELF.">${editingOcc ? "CLOSE ⌃" : "EDIT →"}</button>
           </div>
+          ${renderTickPrompt(s, o.key)}
           ${editingOcc ? renderOccEditForm(b, o, isSavings) : ""}`;
       }).join("") : "";
 
-      const due = Number(b.dueDateOfMonth) || 0;
+      // One landing of a weekly or fortnightly bill prints the day it lands,
+      // which is not the day of the month the record happens to hold.
+      const due = occs.length && BudgetEngine.countsInDays(freq) ? first.day : Number(b.dueDateOfMonth) || 0;
       const overdue = !first.paid && sameMonth && due > 0 && due < todayDay;
       return `
         <div class="inc-row">
@@ -7619,11 +8270,11 @@ const UI = (() => {
             ${multi ? `<div class="meta">${Util.esc(freq.label)} · ${occs.length} THIS MONTH</div>` : noteFor(first)}
           </div>
           ${multi
-            ? `<div class="inc-amt"><button class="link" style="padding:0;min-height:auto;text-decoration:none;border-bottom:1px solid rgba(26,58,140,0.4);font-size:15px;font-weight:400;letter-spacing:inherit;" data-action="edit-item" data-kind="${isSavings ? "savings" : "bill"}" data-id="${Util.esc(b.id)}" aria-expanded="${editStates[(isSavings ? "savings" : "bill") + "_" + b.id] ? "true" : "false"}" data-learn="WHAT THIS ONE COMES TO THIS MONTH, ADDED UP ACROSS ITS DATES. TAP IT TO EDIT THE BILL — ITS NAME, HOW OFTEN IT LANDS, AND WHAT IT USUALLY COSTS. TO CHANGE ONE PARTICULAR DATE, OPEN THE ROW AND EDIT THAT DATE INSTEAD.">${Util.esc(Util.fmtMoney(occs.reduce((a,o)=>a+o.amount,0), 0))}</button></div>`
+            ? `<div class="inc-amt"><button class="link" style="padding:0;min-height:auto;text-decoration:none;border-bottom:1px solid rgba(26,58,140,0.4);font-size:15px;font-weight:400;letter-spacing:inherit;" data-action="edit-item" data-kind="${isSavings ? "savings" : "bill"}" data-id="${Util.esc(b.id)}" aria-expanded="${editStates[(isSavings ? "savings" : "bill") + "_" + b.id] ? "true" : "false"}" data-learn="WHAT THIS ONE COMES TO THIS MONTH, ADDED UP ACROSS ITS DATES. TAP IT TO EDIT THE BILL — ITS NAME, HOW OFTEN IT LANDS, AND WHAT IT USUALLY COSTS. TO CHANGE ONE PARTICULAR DATE, OPEN THE ROW AND EDIT THAT DATE INSTEAD.">${Util.esc(Util.fmtExact(occs.reduce((a,o)=>a+o.amount,0)))}</button></div>`
             : amountCell(first, isSavings, overdue, due)}
           ${multi
             ? `<button class="inc-chev ${open ? "open" : ""}${doneCount === occs.length ? " all-clear" : ""}" data-action="bill-expand" data-id="${Util.esc(b.id)}" aria-expanded="${open ? "true" : "false"}" aria-label="${doneCount} OF ${occs.length} ${verb} · ${open ? "COLLAPSE" : "EXPAND"}" data-learn="THIS ONE LANDS MORE THAN ONCE A MONTH, SO A SINGLE CHECKBOX COULDN'T SAY WHICH ONES HAVE GONE OUT. OPEN IT FOR A ROW PER DATE, EACH WITH ITS OWN AMOUNT AND ITS OWN TICK.">${doneCount}/${occs.length} <span class="arrow">⌄</span></button>`
-            : tick(first, verb)}
+            : occs.length ? tick(first, verb) : `<div class="meta" style="text-align:center;">NONE THIS MONTH</div>`}
         </div>
         ${/* A bill that lands more than once prints what the month comes to,
               and tapping that total opens the BILL — its name, its cadence,
@@ -7650,13 +8301,15 @@ const UI = (() => {
           ? renderEditForm(isSavings ? "savings" : "bill", b, "month",
               multi ? null : first.amount, month)
           : ""}
-        ${subRows}
-        ${renderBillLinkPrompt(b)}`;
+        ${nextDateLinkHtml(isSavings ? "savings" : "bill", b)}
+        ${multi ? "" : renderTickPrompt(s, first.key)}
+        ${subRows}`;
     };
 
     const byDue = (a, b) => (Number(a.dueDateOfMonth) || 0) - (Number(b.dueDateOfMonth) || 0);
-    const billItems = bills.filter(b => b.category !== "savings").slice().sort(byDue);
-    const savingsItems = bills.filter(b => b.category === "savings").slice().sort(byDue);
+    const byLanding = (a, b) => BudgetEngine.firstDayIn(a, month) - BudgetEngine.firstDayIn(b, month);
+    const billItems = bills.filter(b => b.category !== "savings").slice().sort(byLanding);
+    const savingsItems = bills.filter(b => b.category === "savings").slice().sort(byLanding);
 
     // Credit cards carrying a balance ride along in the RECURRING list so every
     // monthly obligation is visible in one place. A card's figures live on the
@@ -7671,14 +8324,16 @@ const UI = (() => {
     // identically; only the label under the name differs.
     const debtRowItem = (d, label, kindLabel) => {
       const paidTxn = tickPayTxnFor(s, d.id);
+      const minimum = debtMinimumState(s, d);
       // A cleared balance normally drops the row out of this list; keep it
       // while its tick is on, or there'd be no way left to undo the payment.
-      if ((Number(d.balance) || 0) <= 0 && !paidTxn) return null;
+      if ((Number(d.balance) || 0) <= 0 && !paidTxn && !(minimum.paid > 0)) return null;
       return {
         debt: d,
         label: label,
         kindLabel: kindLabel,
-        amount: BudgetEngine.debtMinThisMonth(s, d),
+        amount: minimum.amount,
+        minimum: minimum,
         dueDateOfMonth: Number(d.dueDateOfMonth) || 0,
         paidTxn: paidTxn
       };
@@ -7706,13 +8361,15 @@ const UI = (() => {
 
     const debtRowFor = (c) => {
       const due = Number(c.dueDateOfMonth) || 0;
-      const paid = !!c.paidTxn;
-      const overdue = !paid && sameMonth && due > 0 && due < todayDay;
+      const paid = !!c.paidTxn || c.minimum.covered;
+      const overdue = !c.minimum.covered && sameMonth && due > 0 && due < todayDay;
       // Nothing to log without a minimum on the debt.
       const canPay = c.amount > 0;
-      const paidNote = paid
-        ? ` · PAID ${Util.fmtMoney(Number(c.paidTxn.amount) || 0, 0)}`
+      const paidNote = c.minimum.paid > 0
+        ? ` · ${c.minimum.note}`
         : (canPay ? "" : " · SET A MINIMUM IN SETTINGS");
+      // Paid through LOG PAYMENT, so there is no tick here to take back.
+      const locked = !canPay || (c.minimum.covered && !c.paidTxn);
       return `
         <div class="inc-row">
           <div>
@@ -7720,10 +8377,10 @@ const UI = (() => {
             <div class="meta">${Util.esc(c.kindLabel)}${Util.esc(paidNote)}</div>
           </div>
           <div class="inc-amt">
-            ${Util.esc(Util.fmtMoney(c.amount, 0))}
+            ${Util.esc(Util.fmtExact(c.amount))}
             <span class="${overdue ? "text-danger" : ""}" style="opacity:0.75;">DUE ${due || "-"}</span>
           </div>
-          <button class="txn-check ${paid ? "checked" : ""} ${canPay ? "" : "disabled"}"${canPay ? "" : " disabled"} data-action="card-min-toggle" data-id="${Util.esc(c.debt.id)}" aria-label="PAID" data-learn="TICK TO LOG A PAYMENT AGAINST THIS DEBT. IT ASKS WHETHER YOU PAID THE MINIMUM OR A DIFFERENT AMOUNT, THEN RECORDS A DEBIT TRANSACTION AND REDUCES THE BALANCE. IT TICKS ON THE DEBTS TAB TOO; UNTICK TO UNDO BOTH."></button>
+          <button class="txn-check ${paid ? "checked" : ""} ${locked ? "disabled" : ""}"${locked ? " disabled" : ""} data-action="card-min-toggle" data-id="${Util.esc(c.debt.id)}" aria-label="PAID" data-learn="TICK TO LOG A PAYMENT AGAINST THIS DEBT. IT ASKS WHETHER YOU PAID THE MINIMUM OR A DIFFERENT AMOUNT, THEN RECORDS A DEBIT TRANSACTION AND REDUCES THE BALANCE. IT TICKS ON THE DEBTS TAB TOO; UNTICK TO UNDO BOTH."></button>
         </div>
         ${renderMinPayPrompt(s, c.debt)}`;
     };
@@ -7739,14 +8396,39 @@ const UI = (() => {
     // A card's contribution is capped at its minimum: this line is progress
     // toward what's owed, so overpaying a card shouldn't push it past 100%.
     // The full amount paid still shows on the row and in the debt balance.
-    const headerPaidTotal = paidTotal + (titheOn ? titheEffectivePaid : 0) + debtBillItems.reduce((a, c) => {
-      if (!c.paidTxn) return a;
-      return a + Math.min(Number(c.paidTxn.amount) || 0, Number(c.amount) || 0);
-    }, 0);
+    const headerPaidTotal = progress.paidTotal + titheEffectivePaid + debtBillItems.reduce((a, c) =>
+      a + Math.min(c.minimum.paid, Number(c.amount) || 0), 0);
     const headerExpectedTotal = expectedTotal + titheAmt + debtBillItems.reduce(
       (a, c) => a + (Number(c.amount) || 0), 0);
-    const headerPaidCount = paidCount + (titheFullyCleared ? 1 : 0) + debtBillItems.filter(c => c.paidTxn).length;
-    const headerItemCount = bills.length + (titheOn ? 1 : 0) + debtBillItems.length;
+    const headerPaidCount = progress.cleared + (titheAmt > 0 && titheFullyCleared ? 1 : 0) +
+      debtBillItems.filter(c => c.amount > 0 && c.minimum.covered).length;
+    // A month with nothing to tithe on has no tithe to clear.
+    const headerItemCount = bills.length + (titheAmt > 0 ? 1 : 0) + debtBillItems.length;
+
+    // What closed months left unpaid. Its own block above the month's list: it
+    // is not part of this month's total, and it is the first thing to deal with.
+    const carried = BudgetEngine.carriedItems(s);
+    const settled = BudgetEngine.carriedSettled(s);
+    const carriedRow = c => `
+            <div class="inc-row">
+              <div>
+                <div class="inc-label ${c.rec ? "" : "text-danger"}">${Util.esc(c.label)}</div>
+                <div class="meta">${c.kind === "tithe" ? "ON " + Util.esc(Util.fmtMonthLong(c.month)) + " INCOME" : "DUE " + Util.esc(Util.fmtDateShort(c.date))}${
+                  c.rec ? (c.rec.waived ? " · NOT OWED" : ` · PAID ${Util.esc(Util.fmtDateShort(c.rec.paidDate))}`) : ""}</div>
+              </div>
+              <div class="inc-amt">${Util.esc(Util.fmtExact(c.rec && c.rec.waived ? c.rec.waived : c.amount))}</div>
+              <button class="txn-check ${c.rec ? "checked" : ""}" data-action="bill-toggle" data-id="${c.rec ? "undo|" : ""}${Util.esc(c.id)}" aria-label="PAID ${Util.esc(c.label)}" data-learn="MARK THIS ONE FROM A CLOSED MONTH AS PAID. IT STOPS BEING HELD BACK FROM SAFE TO SPEND."></button>
+            </div>
+            ${c.rec ? "" : `<div style="margin-top:-4px;"><button class="link" style="padding:0;min-height:auto;font-size:11px;letter-spacing:0.14em;" data-action="carry-waive" data-id="${Util.esc(c.id)}" data-learn="USE THIS WHEN THE BILL NEVER CAME, OR YOU NO LONGER OWE IT. NOTHING COMES OUT OF YOUR BALANCE.">× NOT OWED</button></div>`}
+            ${c.rec ? "" : renderTickPrompt(s, c.id)}`;
+    const carriedHtml = (carried.length || settled.length) ? `
+          <div style="margin-top:24px;" data-learn="BILLS AND TITHE FROM A MONTH THAT HAS CLOSED, STILL UNTICKED WHEN IT DID. THEY STAY OWED, AND STAY OUT OF SAFE TO SPEND, UNTIL YOU TICK THEM.">
+            <div class="sub-label ${carried.length ? "text-danger" : ""}">${carried.length
+              ? `STILL OWED FROM BEFORE ${Util.esc(Util.fmtMonthLong(month))} · ${Util.esc(Util.fmtExact(BudgetEngine.carriedTotal(s)))}`
+              : `SETTLED FROM BEFORE ${Util.esc(Util.fmtMonthLong(month))}`}</div>
+            ${carried.concat(settled).map(carriedRow).join("")}
+            ${carried.length > 1 ? `<button class="link" style="margin-top:8px;" data-action="carry-all-paid" data-learn="IF YOU PAID ALL OF THESE AND JUST NEVER TICKED THEM, THIS MARKS EACH ONE PAID ON THE DAY IT WAS DUE.">ALL OF THESE WERE PAID ON TIME →</button>` : ""}
+          </div>` : "";
 
     // Same add-form machinery Settings uses, surfaced at the end of each group.
     const addLink = (kind, label) => addForms[kind]
@@ -7794,8 +8476,9 @@ const UI = (() => {
     return `
         <section class="section lavender" data-learn="BILLS STATUS FOR THIS MONTH. TICK EACH BILL AS IT GETS PAID SO YOU CAN SEE WHAT'S LEFT. THIS IS TRACKING ONLY AND NEVER CHANGES YOUR BUDGET MATH.">
           <div class="section-label">→ RECURRING</div>
-          <div class="sub-label" style="margin-top:16px;" data-learn="HOW MUCH OF YOUR MONTHLY TOTAL YOU'VE MARKED PAID SO FAR THIS MONTH. COVERS EVERYTHING LISTED BELOW: BILLS, SAVINGS, AND ANY CREDIT CARD OR LOAN MINIMUMS.">${Util.esc(Util.fmtMoney(headerPaidTotal, 0))} OF ${Util.esc(Util.fmtMoney(headerExpectedTotal, 0))} PAID</div>
-          <div class="sub-label" style="margin-top:8px;" data-learn="HOW MANY INDIVIDUAL ROWS BELOW ARE TICKED OFF, CREDIT CARDS AND LOANS INCLUDED.">${headerPaidCount} OF ${headerItemCount} CLEARED</div>
+          <div class="sub-label" style="margin-top:16px;" data-learn="HOW MUCH OF YOUR MONTHLY TOTAL YOU'VE MARKED PAID SO FAR THIS MONTH. COVERS EVERYTHING LISTED BELOW: BILLS, SAVINGS, AND ANY CREDIT CARD OR LOAN MINIMUMS.">${Util.esc(Util.fmtExact(headerPaidTotal))} OF ${Util.esc(Util.fmtExact(headerExpectedTotal))} PAID</div>
+          <div class="sub-label" style="margin-top:8px;" data-learn="HOW MANY OF THE ROWS BELOW ARE FULLY PAID, CREDIT CARDS AND LOANS INCLUDED. A BILL THAT LANDS EVERY WEEK COUNTS ONCE EVERY DATE IS TICKED.">${headerPaidCount} OF ${headerItemCount} CLEARED</div>
+          ${carriedHtml}
           ${listHtml}
         </section>`;
   }
@@ -7885,21 +8568,13 @@ const UI = (() => {
     root.querySelectorAll("[data-action=bill-toggle]").forEach(el => {
       el.addEventListener("click", () => toggleBillPaid(s, el.dataset.id));
     });
-    root.querySelectorAll("[data-action=bill-link-yes]").forEach(el => {
-      el.addEventListener("click", () => {
-        const billId = el.dataset.id;
-        const p = billLinkPrompts[billId];
-        if (!p) return;
-        const txn = (s.transactions || []).find(t => t && t.id === p.txnId);
-        if (!txn) { delete billLinkPrompts[billId]; render(); return; }
-        toggleBillPaid(s, billId, { txn, tier: "exact", certain: true, confirmed: true });
-      });
+    root.querySelectorAll("[data-action=carry-waive]").forEach(el => {
+      el.addEventListener("click", () => toggleBillPaid(s, el.dataset.id, { waived: true }));
     });
-    root.querySelectorAll("[data-action=bill-link-no]").forEach(el => {
-      // null (not undefined) means "no link" — it stops toggleBillPaid going
-      // back and finding the same candidate again.
-      el.addEventListener("click", () => toggleBillPaid(s, el.dataset.id, null));
+    root.querySelectorAll("[data-action=carry-all-paid]").forEach(el => {
+      el.addEventListener("click", () => settleAllCarried(s));
     });
+    bindTickPromptEvents(s);
     root.querySelectorAll("[data-action=tithe-expand-toggle]").forEach(el => {
       el.addEventListener("click", () => { titheExpanded = !titheExpanded; render(); });
     });
@@ -8021,7 +8696,9 @@ const UI = (() => {
   // "fuzzy" is close enough to link (which fixes the double-count) but not to
   // teach billMap, since a merchant learned wrong would auto-tick the wrong
   // bill on every future import.
-  function findTxnForBill(s, bill, month) {
+  // `around` narrows the search for a bill that lands several times a month, or
+  // one carried from a closed month: { from, to } dates the payment has to be in.
+  function findTxnForBill(s, bill, month, around) {
     if (!bill || !bill.id) return null;
     const ym = /^\d{4}-\d{2}$/.test(String(month || "")) ? month : Util.currentMonthYM();
     const linked = linkedTxnIds(s);
@@ -8046,7 +8723,7 @@ const UI = (() => {
       if (t.categoryType === "debt" || t.tickPay) continue; // debt payments have their own tick
       if (linked[t.id]) continue;
       const d = String(t.date || "");
-      if (d < graceStart || d > monthEnd) continue;
+      if (around ? (d < around.from || d > around.to) : (d < graceStart || d > monthEnd)) continue;
       const key = t.merchantKey || ImportEngine.normalizeMerchantKey(t.note || "");
       const m = matchSettingsItem({ merchantKey: key, amount: t.amount }, [bill]);
       if (!m) continue;
@@ -8129,100 +8806,214 @@ const UI = (() => {
     } catch (e) { alert("COULDN'T SAVE; CHECK CONNECTION"); console.warn(e); render(); }
   }
 
-  async function toggleBillPaid(s, billId, link) {
+  /* What a PAID? tick is about. The id is one of:
+       a bill, one of its dates, or tithe    "<key>"            this month
+       something a closed month left unpaid  "<YYYY-MM>|<key>"
+       spending on a card linked to no debt  "credit:<card>"
+       a payment of either of those, undone  "undo|<YYYY-MM>|<key>"
+     `asks` means it always wants a date and an amount, because the figure on
+     the row is only what is owed and not necessarily what was paid. */
+  function tickTarget(s, id) {
+    const all = s.billsPaid || {};
+    // Taking one back names the record itself. A card or a carried tithe can be
+    // part paid, so the same row can have something to undo and more to pay.
+    if (id.indexOf("undo|") === 0) {
+      const [, month, key] = id.split("|");
+      return (all[month] || {})[key] ? { month, key, paid: true } : null;
+    }
+    const bar = id.indexOf("|");
+    if (bar > 0) {
+      const month = id.slice(0, bar), key = id.slice(bar + 1);
+      const item = BudgetEngine.carriedItems(s).find(c => c.id === id);
+      if (!item) return null;
+      let free = key;
+      for (let n = 1; (all[month] || {})[free] && all[month][free].paid; n++) free = key + ":" + n;
+      return {
+        month, key: free, paid: false, carried: true, asks: true, tithe: item.kind === "tithe",
+        amount: item.amount, label: item.label, date: item.date,
+        bill: (s.bills || []).find(b => b && b.id === item.billId) || null
+      };
+    }
     const month = s.currentMonth;
+    const paid = all[month] || {};
+    if (BudgetEngine.isCreditKey(id)) {
+      const cardId = id.split(":")[1];
+      const row = BudgetEngine.unpaidCreditByCard(s).find(o => BudgetEngine.creditKey(o.cardId) === "credit:" + cardId);
+      if (!row) return null;
+      let key = id;
+      for (let n = 1; paid[key]; n++) key = "credit:" + cardId + ":" + n;
+      return { month, key, paid: false, credit: true, asks: true, amount: row.amount, label: row.cardId ? row.label : "CARD SPENDING", bill: null };
+    }
+    if (paid[id] && paid[id].paid) return { month, key: id, paid: true };
+    // Tithe isn't a stored bill (see BudgetEngine.titheBillView), so it has its
+    // own amount source. Its per-pay-day rows use "tithe:<incomeId>:<n>" ids,
+    // each trackable apart from the one total checkmark.
+    if (id === "tithe") return { month, key: id, paid: false, tithe: true, amount: BudgetEngine.titheDue(s), label: "TITHE", bill: null };
+    if (id.indexOf("tithe:") === 0) {
+      // Either a per-pay-day id or the pre-split whole-source one; the earliest
+      // landing answers to both, so a single lookup covers old and new records
+      // and the share always matches what the row displayed.
+      const landing = BudgetEngine.titheLandings(s, month).find(l => l.key === id || l.legacyKey === id);
+      return landing ? { month, key: id, paid: false, tithe: true, amount: landing.share, label: "TITHE", bill: null } : null;
+    }
+    // A bill id, or "<billId>:<n>" for the nth date of a bill that lands more
+    // than once a month. Either way the amount comes from the occurrence, so a
+    // month where the usage was heavy records what was actually owed.
+    const found = BudgetEngine.billOccurrenceFor(s, id, month);
+    if (!found) return null;
+    return { month, key: id, paid: false, amount: found.occ.amount, label: found.bill.label, date: found.occ.date, bill: found.bill };
+  }
+
+  // The payment for this, if it is already in the ledger. Linking marks a bill
+  // paid against a specific transaction, so getting it wrong hides an unpaid
+  // bill AND shifts Safe To Spend.
+  function findTxnForTick(s, target) {
+    const shift = (iso, n) => new Date(Date.parse(iso + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+    if (target.credit) {
+      const linked = linkedTxnIds(s);
+      const since = shift(Util.todayISO(), -35);
+      const txn = (s.transactions || []).find(t => t && t.paymentType !== "credit" && t.categoryType !== "debt" &&
+        !linked[t.id] && String(t.date || "") >= since && Math.abs((Number(t.amount) || 0) - target.amount) < 0.01);
+      return txn ? { txn, certain: false, direct: false } : null;
+    }
+    if (!target.bill) return null;
+    let around = null;
+    if (target.carried) around = { from: shift(target.date, -5), to: Util.todayISO() };
+    else if (BudgetEngine.billOccurrences(s, target.bill).length > 1) {
+      const half = Math.ceil((BudgetEngine.billFrequency(target.bill).everyDays || 7) / 2);
+      around = { from: shift(target.date, -half), to: shift(target.date, half) };
+    }
+    return findTxnForBill(s, target.bill, target.month, around);
+  }
+
+  /* The one place a PAID? tick is written, whatever screen it came from.
+
+     The first press passes no `answer`. A payment already in the ledger that
+     identifies itself is linked without asking; one that only looks right is
+     put to the user. Otherwise, once a balance has been confirmed, the tick
+     asks when the money left. It has to: a bill paid on the 3rd and ticked on
+     the 6th, after confirming the 5th's balance, is already inside that
+     balance, and taking it off again made Safe To Spend short by the bill.
+
+     `answer` is what came back: { link }, { date, amount, already } or
+     { waived }. */
+  async function toggleBillPaid(s, id, answer) {
+    const target = tickTarget(s, id);
+    delete billLinkPrompts[id];
+    if (!target) { render(); return; }
     const all = { ...(s.billsPaid || {}) };
-    const forMonth = { ...(all[month] || {}) };
-    let billLearnPatch = {};
-    delete billLinkPrompts[billId];
-    if (forMonth[billId] && forMonth[billId].paid) {
-      delete forMonth[billId];
+    const forMonth = { ...(all[target.month] || {}) };
+    const patch = {};
+    if (target.paid) {
+      delete forMonth[target.key];
     } else {
-      // Tithe isn't a stored bill (see BudgetEngine.titheBillView), so it needs
-      // its own amount source instead of the s.bills lookup below. Its
-      // per-income-source breakdown rows use "tithe:<incomeId>" ids, each
-      // independently trackable from the one total checkmark.
-      let amount;
-      let bill = null;
-      if (billId === "tithe") {
-        amount = BudgetEngine.tithe(s);
-      } else if (billId.indexOf("tithe:") === 0) {
-        // Either a per-pay-day id or the pre-split whole-source one; the
-        // earliest landing answers to both, so a single lookup covers old and
-        // new records and the share always matches what the row displayed.
-        const landing = BudgetEngine.titheLandings(s, month)
-          .find(l => l.key === billId || l.legacyKey === billId);
-        if (landing) {
-          amount = landing.share;
-        } else {
-          // A source deleted since the record was written. Fall back to the
-          // old arithmetic so the tick can still be cleared rather than
-          // becoming an orphan nothing can remove.
-          const src = (s.income || []).find(i => i.id === billId.slice("tithe:".length));
-          if (!src) return;
-          amount = (Number(src.amount) || 0) * BudgetEngine.tithePercent(s) / 100;
-        }
-      } else {
-        // A bill id, or "<billId>:<n>" for the nth occurrence of a bill that
-        // lands more than once a month. Either way the amount comes from the
-        // occurrence, so a month where the usage was heavy records what was
-        // actually owed rather than the usual figure.
-        const found = BudgetEngine.billOccurrenceFor(s, billId, month);
-        if (!found) return;
-        bill = found.bill;
-        amount = found.occ.amount;
-      }
-      // If this payment is already sitting in the ledger, link to it rather
-      // than recording a second, independent outflow of the same money. But
-      // linking marks a bill paid against a specific transaction, so getting it
-      // wrong hides an unpaid bill AND shifts Safe To Spend. Only a row that
-      // identifies itself — already filed under this bill, or a merchant
-      // confirmed as this bill before — goes through without asking.
-      //
-      // `link` is passed in when the user has just answered the prompt; the
-      // `undefined` case is the first press of the checkbox.
-      if (link === undefined) {
-        const found = bill ? findTxnForBill(s, bill, month) : null;
-        if (found && !found.certain) {
-          billLinkPrompts[billId] = {
-            txnId: found.txn.id,
-            note: found.txn.note || "",
-            amount: Number(found.txn.amount) || 0,
-            date: found.txn.date || "",
-            billLabel: bill ? bill.label : ""
+      let link = answer && answer.link || null;
+      if (!answer || answer.unlinked) {
+        const found = answer ? null : findTxnForTick(s, target);
+        if (found && found.certain && !target.carried) link = found;
+        else if (found) {
+          billLinkPrompts[id] = {
+            mode: "link", txnId: found.txn.id, note: found.txn.note || "",
+            amount: Number(found.txn.amount) || 0, date: found.txn.date || "", label: target.label
+          };
+          render();
+          return;
+        } else if (target.asks || BudgetEngine.hasAnchor(s)) {
+          billLinkPrompts[id] = {
+            mode: "date", date: Util.todayISO(), label: target.label,
+            amount: target.asks ? String(Math.round(target.amount * 100) / 100) : null, error: ""
           };
           render();
           return;
         }
-        link = found;
       }
-      forMonth[billId] = {
+      const waived = !!(answer && answer.waived);
+      // The transaction's own date and amount beat the row's when there is one.
+      const amount = waived ? 0 : link ? (Number(link.txn.amount) || target.amount)
+        : (answer && answer.amount != null) ? answer.amount : target.amount;
+      const anchor = BudgetEngine.latestAnchor(s);
+      forMonth[target.key] = {
         paid: true,
-        // The transaction's own date beats "today" when we found one — it's
-        // when the money actually moved.
-        paidDate: link ? (link.txn.date || Util.todayISO()) : Util.todayISO(),
-        // Likewise the real amount paid, which may differ from the budgeted one.
-        amount: Math.round((link ? (Number(link.txn.amount) || amount) : amount) * 100) / 100,
-        // Lets the balance tell a tick made after confirming today's balance
-        // from one made before it; see billPaymentsSinceAnchor.
-        createdAt: Date.now(),
+        paidDate: (link && link.txn.date) || (answer && answer.date) || Util.todayISO(),
+        amount: Math.round(amount * 100) / 100,
+        // Lets the balance tell a payment made after it was confirmed from one
+        // made before; see billPaymentsSinceAnchor. On the day itself only the
+        // user knows, and "already left" is stored as no later than the balance.
+        createdAt: answer && answer.already && anchor ? BudgetEngine.num(anchor.createdAt) : Date.now(),
         source: "manual",
         txnId: link ? link.txn.id : null
       };
-      // Learn the merchant only from something the user stood behind — a row
+      if (waived) forMonth[target.key].waived = Math.round(target.amount * 100) / 100;
+      if (target.carried) forMonth[target.key].settledIn = s.currentMonth;
+      // Learn the merchant only from something the user stood behind: a row
       // already filed under this bill, or a match they just said yes to. A
       // wrong one would silently auto-tick this bill from the wrong merchant on
       // every future import, which is far worse than being asked again.
-      if (link && (link.direct || link.confirmed)) {
+      if (link && target.bill && (link.direct || link.confirmed)) {
         const key = link.txn.merchantKey || ImportEngine.normalizeMerchantKey(link.txn.note || "");
-        if (key) billLearnPatch = { billMap: { ...(s.billMap || {}), [key]: billId } };
+        if (key) patch.billMap = { ...(s.billMap || {}), [key]: target.bill.id };
       }
     }
-    all[month] = forMonth;
+    all[target.month] = forMonth;
+    patch.billsPaid = all;
     try {
-      await DataService.update({ billsPaid: all, ...billLearnPatch });
+      await DataService.update(patch);
       render();
     } catch (e) { alert("COULDN'T SAVE; CHECK CONNECTION"); console.warn(e); }
+  }
+
+  // Everything a closed month left, paid on the day it was due. A payment that
+  // is already in the ledger is linked; one that only might be is asked about
+  // instead of being counted twice.
+  async function settleAllCarried(s) {
+    const items = BudgetEngine.carriedItems(s);
+    if (!items.length || !confirm("MARK ALL " + items.length + " AS PAID ON THE DAY THEY WERE DUE?")) return;
+    const all = { ...(s.billsPaid || {}) };
+    const anchor = BudgetEngine.latestAnchor(s);
+    let wrote = false;
+    items.forEach(c => {
+      const now = { ...s, billsPaid: all };
+      const target = tickTarget(now, c.id);
+      if (!target || target.paid) return;
+      delete billLinkPrompts[c.id];
+      const found = findTxnForTick(now, target);
+      if (found && !found.certain) {
+        billLinkPrompts[c.id] = {
+          mode: "link", txnId: found.txn.id, note: found.txn.note || "",
+          amount: Number(found.txn.amount) || 0, date: found.txn.date || "", label: target.label
+        };
+        return;
+      }
+      // Due the very day the balance was confirmed: only the user knows which
+      // side of it the payment fell, so that one is asked too.
+      if (!found && anchor && anchor.date === target.date) {
+        billLinkPrompts[c.id] = { mode: "date", date: target.date, label: target.label, amount: String(target.amount), error: "" };
+        return;
+      }
+      all[target.month] = { ...(all[target.month] || {}), [target.key]: {
+        paid: true, paidDate: found ? found.txn.date : target.date,
+        amount: Math.round((found ? Number(found.txn.amount) || target.amount : target.amount) * 100) / 100,
+        createdAt: Date.now(), source: "manual", txnId: found ? found.txn.id : null, settledIn: s.currentMonth
+      } };
+      wrote = true;
+    });
+    try {
+      if (wrote) await DataService.update({ billsPaid: all });
+      render();
+    } catch (e) { alert("COULDN'T SAVE; CHECK CONNECTION"); console.warn(e); }
+  }
+
+  // Where a minimum stands this month, for the row on either tab. Every payment
+  // on the debt counts toward it, not only the one this tick wrote.
+  function debtMinimumState(s, d) {
+    const amount = Math.round(BudgetEngine.debtMinThisMonth(s, d) * 100) / 100;
+    const paid = Math.round(BudgetEngine.debtPaidIn(s, d.id, s.currentMonth) * 100) / 100;
+    const left = Math.round(BudgetEngine.debtMinStillDue(s, d, s.currentMonth) * 100) / 100;
+    const covered = paid > 0 && left <= 0;
+    return {
+      amount, paid, left, covered,
+      note: paid <= 0 ? "" : covered ? "PAID " + Util.fmtExact(paid) : "PAID " + Util.fmtExact(paid) + "; " + Util.fmtExact(left) + " TO GO"
+    };
   }
 
   // Shared by the BILLS tab card rows and the DEBTS tab cards so one tick works
@@ -8234,7 +9025,7 @@ const UI = (() => {
     root.querySelectorAll("[data-action=min-pay-min]").forEach(el => {
       el.addEventListener("click", () => {
         const d = (s.debts || []).find(x => x.id === el.dataset.id);
-        if (d) logDebtTickPayment(s, el.dataset.id, BudgetEngine.debtMinThisMonth(s, d));
+        if (d) logDebtTickPayment(s, el.dataset.id, debtMinToPay(s, d));
       });
     });
     root.querySelectorAll("[data-action=min-pay-custom]").forEach(el => {
@@ -8244,7 +9035,7 @@ const UI = (() => {
         if (!f) return;
         f.mode = "custom";
         // Prefill with the minimum so it's an edit, not a blank field.
-        f.amount = d ? String(Math.round(BudgetEngine.debtMinThisMonth(s, d) * 100) / 100 || "") : "";
+        f.amount = d ? String(debtMinToPay(s, d) || "") : "";
         f.error = "";
         render();
       });
@@ -8285,6 +9076,11 @@ const UI = (() => {
   //
   // Unlike a bill's tick this is a real ledger event, so ticking asks first
   // whether it was the minimum or some other amount rather than assuming.
+  // What is left of the minimum, or all of it when nothing is.
+  function debtMinToPay(s, debt) {
+    const m = debtMinimumState(s, debt);
+    return m.left > 0 ? m.left : m.amount;
+  }
   function tickPayTxnFor(s, debtId) {
     return (s.transactions || []).find(t =>
       t && t.tickPay && t.categoryType === "debt" &&
@@ -8330,7 +9126,7 @@ const UI = (() => {
       render();
       return;
     }
-    const minAmt = Math.round(BudgetEngine.debtMinThisMonth(s, debt) * 100) / 100;
+    const minAmt = debtMinToPay(s, debt);
     const isCouple = s.settings && s.settings.mode === "couple";
     const txn = withDebtApplied(s.debts, null, {
       id: Util.uuid(),
@@ -8361,33 +9157,110 @@ const UI = (() => {
     } catch (e) { f.error = "COULDN'T SAVE; CHECK CONNECTION"; render(); console.warn(e); }
   }
 
-  // The confirm step itself. Rendered as a sibling of the row that opened it,
-  // from either tab, so both places get the identical prompt.
-  // Asked before a tick is linked to a transaction that only *looks* like this
-  // bill. Saying yes marks it paid against that payment and remembers the
-  // merchant; saying no records the tick as its own outflow and leaves the
-  // transaction where it is. Either answer is safe — the wrong one silently
-  // applied is not.
-  function renderBillLinkPrompt(bill) {
-    const p = billLinkPrompts[bill.id];
+  /* The question a tick can raise, drawn under the row that raised it. Two
+     forms: is this logged payment the one, and when did the money leave. Either
+     answer to the first is safe; the wrong one silently applied is not. */
+  function renderTickPrompt(s, rawId) {
+    const p = billLinkPrompts[rawId];
     if (!p) return "";
-    const id = Util.esc(bill.id);
-    return `
+    const id = Util.esc(rawId);
+    if (p.mode === "link") return `
       <div class="inline-form">
-        <div class="sub-label">IS THIS THE PAYMENT FOR ${Util.esc(bill.label)}?</div>
+        <div class="sub-label">IS THIS THE PAYMENT FOR ${Util.esc(p.label)}?</div>
         <div class="meta" style="margin-top:8px;"><strong>${Util.esc((p.note || "A LOGGED PAYMENT").slice(0, 48))}</strong> · ${Util.esc(Util.fmtMoney(p.amount, 2))}${p.date ? ` · ${Util.esc(Util.fmtDateShort(p.date))}` : ""}</div>
-        <div class="meta" style="margin-top:8px; opacity:0.8;">YES LINKS THEM SO THE PAYMENT ISN'T COUNTED TWICE, AND REMEMBERS THIS MERCHANT FOR NEXT TIME. NO JUST MARKS THE BILL PAID.</div>
+        <div class="meta" style="margin-top:8px; opacity:0.8;">YES LINKS THEM SO THE PAYMENT ISN'T COUNTED TWICE.</div>
         <div class="row-actions">
-          <button class="cta ghost" data-action="bill-link-no" data-id="${id}">× NO, IT'S SOMETHING ELSE</button>
-          <button class="cta" data-action="bill-link-yes" data-id="${id}">→ YES, THAT'S IT</button>
+          <button class="cta ghost" data-action="bill-link-no" data-id="${id}" data-learn="THIS IS SOME OTHER PAYMENT. THE TICK IS RECORDED ON ITS OWN.">× NO, IT'S SOMETHING ELSE</button>
+          <button class="cta" data-action="bill-link-yes" data-id="${id}" data-learn="THIS IS THE PAYMENT. THE TWO ARE LINKED AND COUNTED ONCE.">→ YES, THAT'S IT</button>
         </div>
       </div>`;
+    const when = tickDateState(s, p.date);
+    return `
+      <div class="inline-form" data-tick-form="${id}">
+        <div class="sub-label">WHEN DID ${Util.esc(p.label)} LEAVE YOUR ACCOUNT?</div>
+        ${p.amount == null ? "" : `<div class="field"><label>AMOUNT PAID</label><input data-action="tick-amount" data-id="${id}" value="${Util.esc(p.amount)}" inputmode="decimal"></div>`}
+        <div class="field"><label>DATE PAID</label><input type="date" data-action="tick-date" data-id="${id}" value="${Util.esc(p.date)}" max="${Util.esc(Util.todayISO())}"></div>
+        <div class="meta" data-tick-note>${Util.esc(when.note)}</div>
+        ${p.error ? `<div class="text-danger meta">${Util.esc(p.error)}</div>` : ""}
+        <div class="row-actions" data-tick-same style="${when.same ? "" : "display:none;"}">
+          <button class="cta ghost" data-action="tick-save" data-already="1" data-id="${id}" data-learn="THE BALANCE YOU CONFIRMED ALREADY HAD THIS PAYMENT TAKEN OUT, SO IT ISN'T TAKEN OUT AGAIN.">IT HAD ALREADY LEFT</button>
+          <button class="cta" data-action="tick-save" data-id="${id}" data-learn="THE PAYMENT WENT OUT AFTER YOU CONFIRMED THE BALANCE, SO IT COMES OFF IT NOW.">→ IT LEFT AFTER THAT</button>
+        </div>
+        <div class="row-actions" data-tick-other style="${when.same ? "display:none;" : ""}">
+          <button class="cta ghost" data-action="tick-cancel" data-id="${id}">× CANCEL</button>
+          <button class="cta" data-action="tick-save" data-id="${id}" data-learn="RECORD THIS AS PAID ON THE DATE ABOVE.">→ MARK PAID</button>
+        </div>
+        <button class="link" data-tick-same data-action="tick-cancel" data-id="${id}" style="margin-top:8px;${when.same ? "" : "display:none;"}">× CANCEL</button>
+      </div>`;
+  }
+  // What a payment date means against the last confirmed balance.
+  function tickDateState(s, date) {
+    const a = BudgetEngine.latestAnchor(s);
+    if (!a || !BudgetEngine.isRealDate(date)) return { same: false, note: "" };
+    const on = Util.fmtDateShort(a.date);
+    if (date === a.date) return { same: true, note: "YOU CONFIRMED YOUR BALANCE THAT DAY. HAD THIS ALREADY LEFT WHEN YOU DID?" };
+    return date < a.date
+      ? { same: false, note: "THE BALANCE YOU CONFIRMED ON " + on + " ALREADY HAS THIS TAKEN OUT." }
+      : { same: false, note: "THIS COMES OFF THE BALANCE YOU CONFIRMED ON " + on + "." };
+  }
+  function bindTickPromptEvents(s) {
+    root.querySelectorAll("[data-action=bill-link-yes]").forEach(el => {
+      el.addEventListener("click", () => {
+        const p = billLinkPrompts[el.dataset.id];
+        if (!p) return;
+        const txn = (s.transactions || []).find(t => t && t.id === p.txnId);
+        if (!txn) { delete billLinkPrompts[el.dataset.id]; render(); return; }
+        toggleBillPaid(s, el.dataset.id, { link: { txn, certain: true, confirmed: true } });
+      });
+    });
+    root.querySelectorAll("[data-action=bill-link-no]").forEach(el => {
+      el.addEventListener("click", () => toggleBillPaid(s, el.dataset.id, { unlinked: true }));
+    });
+    root.querySelectorAll("[data-action=tick-cancel]").forEach(el => {
+      el.addEventListener("click", () => { delete billLinkPrompts[el.dataset.id]; render(); });
+    });
+    root.querySelectorAll("[data-action=tick-amount]").forEach(el => {
+      el.addEventListener("input", () => {
+        const p = billLinkPrompts[el.dataset.id];
+        if (p) p.amount = el.value;
+      });
+    });
+    root.querySelectorAll("[data-action=tick-date]").forEach(el => {
+      // Updated in place rather than through render(), which would close an open
+      // date picker. Both events: iOS commits on change, desktop fires input.
+      const onDate = () => {
+        const p = billLinkPrompts[el.dataset.id];
+        if (!p) return;
+        p.date = el.value;
+        const form = el.closest("[data-tick-form]");
+        const when = tickDateState(s, p.date);
+        form.querySelector("[data-tick-note]").textContent = when.note;
+        form.querySelectorAll("[data-tick-same]").forEach(x => { x.style.display = when.same ? "" : "none"; });
+        form.querySelector("[data-tick-other]").style.display = when.same ? "none" : "";
+      };
+      el.addEventListener("input", onDate);
+      el.addEventListener("change", onDate);
+    });
+    root.querySelectorAll("[data-action=tick-save]").forEach(el => {
+      el.addEventListener("click", () => {
+        const p = billLinkPrompts[el.dataset.id];
+        if (!p) return;
+        const amount = p.amount == null ? null : Math.round(Util.parseMoney(p.amount) * 100) / 100;
+        p.error = !BudgetEngine.isRealDate(p.date) ? "ENTER A VALID DATE"
+          : p.date > Util.todayISO() ? "THAT DATE HASN'T HAPPENED YET; TICK IT ONCE IT LEAVES"
+          : (amount !== null && !(amount > 0)) ? "ENTER A VALID AMOUNT" : "";
+        if (p.error) { render(); return; }
+        toggleBillPaid(s, el.dataset.id, { date: p.date, amount, already: !!el.dataset.already });
+      });
+    });
   }
 
+  // The confirm step for a debt's minimum. Rendered as a sibling of the row that
+  // opened it, from either tab, so both places get the identical prompt.
   function renderMinPayPrompt(s, debt) {
     const f = minPayPrompts[debt.id];
     if (!f) return "";
-    const minAmt = Math.round(BudgetEngine.debtMinThisMonth(s, debt) * 100) / 100;
+    const minAmt = debtMinToPay(s, debt);
     const id = Util.esc(debt.id);
     // Date the payment actually left the account, not the day you got round to
     // ticking it. Import dedupe compares dates, so a date that matches what the
@@ -8417,7 +9290,7 @@ const UI = (() => {
         ${f.error ? `<div class="text-danger meta">${Util.esc(f.error)}</div>` : ""}
         <div class="row-actions">
           <button class="cta ghost" data-action="min-pay-custom" data-id="${id}">A DIFFERENT AMOUNT</button>
-          <button class="cta" data-action="min-pay-min" data-id="${id}">→ MINIMUM · ${Util.esc(Util.fmtMoney(minAmt, 0))}</button>
+          <button class="cta" data-action="min-pay-min" data-id="${id}">→ MINIMUM · ${Util.esc(Util.fmtExact(minAmt))}</button>
         </div>
         <button class="link" data-action="min-pay-cancel" data-id="${id}" style="margin-top:8px;">× CANCEL</button>
       </div>`;
@@ -8439,13 +9312,14 @@ const UI = (() => {
     const pace = BudgetEngine.debtPace(s);
     const surplus = Math.max(0, BudgetEngine.extraForDebt(s));
     const custom = whatIfExtra();
-    const projectOpts = extra => Object.assign(
-      { startMonth: s.currentMonth, strategy: strat }, extra);
+    const basis = BudgetEngine.debtProjectionBasis(s);
+    const projectOpts = extra => Object.assign({}, basis, extra);
 
-    const now = DebtEngine.project(debtsList, projectOpts({ extraPerMonth: pace.extra }));
-    // The same book with whatever the WHAT IF panel is currently proposing.
-    const tryExtra = pace.extra + custom.perMonth + (whatIf.surplus ? Math.max(0, surplus - pace.extra) : 0);
-    const hasProposal = tryExtra > pace.extra + 0.005 || custom.once > 0;
+    const now = DebtEngine.project(debtsList, projectOpts({}));
+    // The same book with whatever the WHAT IF panel is currently proposing, on
+    // top of the pace the basis already holds.
+    const tryExtra = custom.perMonth + (whatIf.surplus ? Math.max(0, surplus - pace.extra) : 0);
+    const hasProposal = tryExtra > 0.005 || custom.once > 0;
     const sim = hasProposal
       ? DebtEngine.project(debtsList, projectOpts({ extraPerMonth: tryExtra, extraOnce: custom.once }))
       : now;
@@ -8461,15 +9335,14 @@ const UI = (() => {
        hitting because it is far enough away. */
     const targets = debtsList.length ? [12, 24, 36, 60].map(m => ({
       months: m,
-      extra: DebtEngine.extraNeededForMonths(debtsList, m,
-        { startMonth: s.currentMonth, strategy: strat })
-    })).filter(x => x.extra != null && x.extra > pace.extra) : [];
+      extra: DebtEngine.extraNeededForMonths(debtsList, m, basis)
+    })).filter(x => x.extra != null && x.extra > 0) : [];
     const targetsHtml = !debtsList.length ? "" : (targets.length ? `
           <div class="cat-txns" style="margin-top:12px;">
             ${targets.map(x => `
               <div class="cat-txn">
                 <span class="cat-txn-note">DEBT-FREE IN ${x.months === 12 ? "1 YEAR" : (x.months / 12) + " YEARS"}</span>
-                <span class="cat-txn-amt">+${Util.esc(Util.fmtMoney(x.extra - pace.extra, 0))}/MO</span>
+                <span class="cat-txn-amt">+${Util.esc(Util.fmtMoney(x.extra, 0))}/MO</span>
               </div>`).join("")}
           </div>
           <div class="sub-label" style="margin-top:12px; opacity:0.8;">ON TOP OF WHAT YOU PAY NOW, AIMED AT ${strat === "avalanche" ? "THE HIGHEST RATE" : "THE SMALLEST BALANCE"} FIRST</div>`
@@ -8498,14 +9371,17 @@ const UI = (() => {
       // Same tick as the card row on the BILLS tab — one record, both tabs.
       const minAmt = Number(d.minimumPayment) || 0;
       const minPaidTxn = tickPayTxnFor(s, d.id);
+      const minimum = debtMinimumState(s, d);
+      // Paid through LOG PAYMENT, so there is no tick here to take back.
+      const minLocked = minimum.covered && !minPaidTxn;
       const minRowHtml = minAmt > 0 ? `
           <div class="inc-row" style="margin-top:8px;">
             <div>
               <div class="inc-label">MINIMUM THIS MONTH</div>
-              <div class="meta">${minPaidTxn ? `PAID ${Util.esc(Util.fmtMoney(Number(minPaidTxn.amount) || 0, 0))}; BALANCE REDUCED` : "TICK TO LOG A PAYMENT"}</div>
+              <div class="meta">${minimum.paid > 0 ? Util.esc(minimum.note) : "TICK TO LOG A PAYMENT"}</div>
             </div>
-            <div class="inc-amt">${Util.esc(Util.fmtMoney(minAmt, 0))}</div>
-            <button class="txn-check ${minPaidTxn ? "checked" : ""}" data-action="card-min-toggle" data-id="${Util.esc(d.id)}" aria-label="MINIMUM PAID" data-learn="TICK TO LOG A PAYMENT AGAINST THIS DEBT. IT ASKS WHETHER YOU PAID THE MINIMUM OR A DIFFERENT AMOUNT, THEN RECORDS A DEBIT TRANSACTION AND REDUCES THE BALANCE. IT TICKS ALONGSIDE THE CARD ROW ON THE BILLS TAB; UNTICK TO UNDO BOTH."></button>
+            <div class="inc-amt">${Util.esc(Util.fmtExact(minimum.amount))}</div>
+            <button class="txn-check ${minPaidTxn || minimum.covered ? "checked" : ""} ${minLocked ? "disabled" : ""}"${minLocked ? " disabled" : ""} data-action="card-min-toggle" data-id="${Util.esc(d.id)}" aria-label="MINIMUM PAID" data-learn="TICK TO LOG A PAYMENT AGAINST THIS DEBT. IT ASKS WHETHER YOU PAID THE MINIMUM OR A DIFFERENT AMOUNT, THEN RECORDS A DEBIT TRANSACTION AND REDUCES THE BALANCE. IT TICKS ALONGSIDE THE CARD ROW ON THE BILLS TAB; UNTICK TO UNDO BOTH."></button>
           </div>
           ${renderMinPayPrompt(s, d)}` : "";
       return `
@@ -8811,6 +9687,7 @@ const UI = (() => {
         <div class="field"><label>AMOUNT</label><input data-action="debt-pay-input" data-id="${Util.esc(d.id)}" data-field="amount" value="${Util.esc(f.amount)}" inputmode="decimal" placeholder="0"></div>
         ${personChips}
         <div class="field"><label>NOTE</label><input data-action="debt-pay-input" data-id="${Util.esc(d.id)}" data-field="note" value="${Util.esc(f.note)}" maxlength="60" placeholder="NOTE (OPTIONAL)"></div>
+        <div class="meta">COUNTS TOWARD THIS MONTH'S MINIMUM, AND CLEARS ANY LOGGED SPENDING ON A LINKED CARD FIRST.</div>
         ${f.error ? `<div class="text-danger meta">${Util.esc(f.error)}</div>` : ""}
         <div class="row-actions">
           <button class="cta ghost" data-action="debt-pay-cancel" data-id="${Util.esc(d.id)}">× CANCEL</button>
@@ -9148,10 +10025,10 @@ const UI = (() => {
     let mainCell = "";
     let amtCell = "";
     if (kind === "income") {
-      mainCell = `<span>${Util.esc(item.label)} · DUE ${item.dueDateOfMonth || 1}</span>`;
+      mainCell = `<span>${Util.esc(item.label)} · ${Util.esc(whenLabel(item, "DUE"))}</span>`;
       amtCell = `<span>${Util.esc(Util.fmtMoney(Number(item.amount)||0,0))}</span>`;
     } else if (kind === "bill" || kind === "savings") {
-      mainCell = `<span>${Util.esc(item.label)} · DUE ${item.dueDateOfMonth || 1}</span>`;
+      mainCell = `<span>${Util.esc(item.label)} · ${Util.esc(whenLabel(item, "DUE"))}</span>`;
       amtCell = `<span>${Util.esc(Util.fmtMoney(Number(item.amount)||0,0))}</span>`;
     } else if (kind === "spending") {
       mainCell = `<span>${Util.esc(item.label)}</span>`;
@@ -9205,6 +10082,8 @@ const UI = (() => {
       ? BudgetEngine.incomeFrequency(item).perMonth
       : ((kind === "bill" || kind === "savings") ? BudgetEngine.billFrequency(item).perMonth : 1);
     const eachTime = perMonth > 1;
+    const freqId = !hasDate ? "" : (kind === "income" ? BudgetEngine.incomeFrequency(item) : BudgetEngine.billFrequency(item)).id;
+    const counted = freqId === "weekly" || freqId === "biweekly";
     const amountLabel = isDebt ? "BALANCE"
       : (isSpending ? "BUDGETED"
         : (eachTime ? "AMOUNT EACH TIME" : "AMOUNT") + (monthScoped ? " · THIS MONTH" : ""));
@@ -9229,7 +10108,10 @@ const UI = (() => {
         <div class="field"><label>LABEL</label><input data-edit-field="label" value="${Util.esc(item.label||'')}"></div>
         <div class="field"><label>${amountLabel}</label><input data-edit-field="${amountField}" value="${Util.esc(amountValue)}" inputmode="decimal"></div>
         ${monthScoped ? `<div class="meta" data-learn="AMOUNTS TYPED ON THIS TAB BELONG TO THE MONTH YOU ARE LOOKING AT. NEXT MONTH GOES BACK TO THE FIGURE IN SETTINGS ON ITS OWN, WHICH IS WHAT YOU WANT FOR ANYTHING BILLED ON USAGE OR PAID BY THE HOUR. TO CHANGE THE FIGURE FOR GOOD, EDIT IT IN SETTINGS. THE NAME, THE DAY AND HOW OFTEN IT LANDS ARE NOT MONTHLY THINGS, SO THOSE SAVE FOR GOOD FROM HERE TOO.">AMOUNT IS FOR ${Util.esc(Util.fmtMonthLong(month) || "THIS MONTH")} ONLY · SETTINGS HOLDS THE ONE THAT STICKS</div>` : ""}
-        ${hasDate ? `<div class="field"><label>${kind === "income" ? "PAY DAY" : "DUE DAY"}</label><input data-edit-field="dueDateOfMonth" value="${Util.esc(item.dueDateOfMonth||1)}" inputmode="numeric"></div>` : ""}
+        ${hasDate ? `
+          <div class="field" data-when="day" style="${counted ? "display:none;" : ""}"><label>${kind === "income" ? "PAY DAY" : "DUE DAY"}</label><input data-edit-field="dueDateOfMonth" value="${Util.esc(item.dueDateOfMonth||1)}" inputmode="numeric"></div>
+          <div class="field" data-when="second" style="${freqId === "semimonthly" ? "" : "display:none;"}"><label>SECOND DAY</label><input data-edit-field="secondDay" value="${Util.esc(item.secondDay || "")}" inputmode="numeric" placeholder="15 DAYS APART" data-learn="THE OTHER DAY OF THE MONTH THIS LANDS ON. LEAVE IT BLANK FOR ABOUT TWO WEEKS FROM THE FIRST."></div>
+          <div class="field" data-when="date" style="${counted ? "" : "display:none;"}"><label>${kind === "income" ? "NEXT PAY DATE" : "NEXT DUE DATE"}</label><input type="date" data-edit-field="nextDate" value="${Util.esc(BudgetEngine.nextDateFor(item, Util.todayISO()) || "")}" data-learn="THE NEXT REAL DATE THIS LANDS ON. EVERY DATE AFTER IT IS COUNTED FROM THIS ONE, SO IT ONLY HAS TO BE RIGHT ONCE."></div>` : ""}
         ${kind === "income" || kind === "bill" || kind === "savings" ? `
           <div class="field"><label>HOW OFTEN</label></div>
           <div class="chips" data-learn="${kind === "income"
@@ -9434,7 +10316,7 @@ const UI = (() => {
     // budget could spare. A printed forecast is exactly the sort of thing that
     // gets believed later, so it must not be the optimistic one.
     const pace = B.debtPace(s);
-    const sim = DebtEngine.project(debts, { extraPerMonth: pace.extra, startMonth: month, strategy: strat });
+    const sim = DebtEngine.project(debts, B.debtProjectionBasis(s));
     const debtFree = sim.debtFreeDate || "NOT YET";
     const debtFreeLong = Util.fmtMonthLong(monthYMFromShort(debtFree)) || debtFree;
     const target = B.targetDebt(s);
@@ -9514,37 +10396,23 @@ const UI = (() => {
 
     // --- 6. Bills status (counts and totals, plus only what is due or late)
     const bills = s.bills || [];
-    const paidMap = (s.billsPaid || {})[month] || {};
-    const paidCount = bills.filter(b => paidMap[b.id] && paidMap[b.id].paid).length;
-    const paidTotal = bills.reduce((a, b) => {
-      const rec = paidMap[b.id];
-      return a + (rec && rec.paid ? (Number(rec.amount) || 0) : 0);
-    }, 0);
-    const billsRemaining = Math.max(0, B.totalBills(s) - paidTotal);
-
-    const urgent = bills
-      .filter(b => {
-        if (paidMap[b.id] && paidMap[b.id].paid) return false;
-        const due = Number(b.dueDateOfMonth) || 0;
-        return due > 0 && due <= dayInfo.day + 7;
-      })
-      .sort((a, b) => (Number(a.dueDateOfMonth) || 0) - (Number(b.dueDateOfMonth) || 0));
+    const progress = B.billProgress(s);
+    const paidCount = progress.cleared;
+    const billsRemaining = progress.remaining;
+    const urgent = progress.overdue.map(o => ({ ...o, late: true })).concat(progress.dueSoon)
+      .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 
     const urgentShown = urgent.slice(0, 8);
-    const urgentHtml = urgentShown.map(b => {
-      const due = Number(b.dueDateOfMonth) || 0;
-      const late = due < dayInfo.day;
-      return printRow(
-        b.label + (late ? " (LATE, DUE " + due + ")" : " (DUE " + due + ")"),
-        Util.fmtMoney(Number(b.amount) || 0, 0)
-      );
-    }).join("");
+    const urgentHtml = urgentShown.map(o => printRow(
+      o.label + (o.late ? " (LATE, DUE " : " (DUE ") + Util.fmtDateShort(o.date) + ")",
+      Util.fmtExact(o.amount)
+    )).join("");
 
     const billsHtml = `
       <div class="pr-block pr-lavender">
         <div class="pr-label">BILLS</div>
         <div class="pr-mid">
-          ${paidCount} OF ${bills.length} PAID &middot; ${Util.esc(Util.fmtMoney(billsRemaining, 0))} REMAINING THIS MONTH
+          ${paidCount} OF ${bills.length} PAID &middot; ${Util.esc(Util.fmtExact(billsRemaining))} REMAINING THIS MONTH
         </div>
         ${urgentShown.length ? `
           <div class="pr-label" style="margin-top:12px;">DUE NOW OR WITHIN 7 DAYS</div>
@@ -9562,7 +10430,7 @@ const UI = (() => {
       <div class="pr-block pr-charcoal">
         <div class="pr-label" style="opacity:0.85;">CREDIT</div>
         <div class="pr-row" style="border-bottom-color:rgba(202,255,76,0.25);">
-          <span>UNPAID CREDIT THIS MONTH</span>
+          <span>UNPAID CARD SPENDING</span>
           <span class="pr-amt">${Util.esc(Util.fmtMoney(unpaid, 0))}</span>
         </div>
         <div class="pr-row" style="border-bottom-color:rgba(202,255,76,0.25);">
@@ -10002,7 +10870,8 @@ const UI = (() => {
 
     // --- Bills (allow-list: amount, dueDateOfMonth, category; label genericized)
     const bills = s.bills || [];
-    const paidMap = (s.billsPaid || {})[month] || {};
+    const progressById = {};
+    B.billProgress(s).bills.forEach(r => { progressById[r.bill.id] = r; });
     L.push("BILLS AND FIXED EXPENSES");
     L.push("Total monthly bills and savings: " + anonMoney(B.totalBills(s)));
     L.push("Count: " + bills.length);
@@ -10012,12 +10881,13 @@ const UI = (() => {
     bills.forEach((b, idx) => {
       const due = Number(b.dueDateOfMonth) || 0;
       const kind = b.category === "savings" ? "savings" : "bill";
-      const isPaid = !!(paidMap[b.id] && paidMap[b.id].paid);
+      const row = progressById[b.id];
+      const state = row.cleared ? "paid" : row.done ? row.done + " of " + row.occs.length + " paid" : "unpaid";
       const label = anonBillLabel(b.label, idx + 1);
       billAnonById[b.id] = label;
       L.push(label + ": " + anonMoney(b.amount)
         + (due ? " (due day " + due + ")" : "")
-        + " [" + kind + ", " + (isPaid ? "paid" : "unpaid") + "]");
+        + " [" + kind + ", " + state + "]");
     });
     L.push("How much of each month's bills got marked paid:");
     L.push("(the bills counted are the ones in the budget today, priced at that month's amount;");
@@ -10106,7 +10976,7 @@ const UI = (() => {
     const debts = s.debts || [];
     const strat = B.debtStrategy(s);
     const pace = B.debtPace(s);
-    const sim = DebtEngine.project(debts, { extraPerMonth: pace.extra, startMonth: month, strategy: strat });
+    const sim = DebtEngine.project(debts, B.debtProjectionBasis(s));
     L.push("DEBTS");
     L.push("Payoff basis: " + (pace.basis === "observed"
       ? "what has actually been paid over the last " + pace.months + " month(s)"
@@ -10171,9 +11041,11 @@ const UI = (() => {
     L.push("Balance last confirmed: " + (anchorRec ? anchorRec.date + " (" + Util.daysSince(anchorRec.date) + " days ago)" : "never"));
     L.push("Balance in the account now: " + (anchorRec ? anonMoney(B.projectedBalance(s)) : "unknown; no balance confirmed"));
     L.push("Still owed out of it this month: " + anonMoney(B.unpaidObligations(s)));
+    const carriedNow = B.carriedTotal(s);
+    if (carriedNow > 0) L.push("  of which left over from earlier months: " + anonMoney(carriedNow));
     L.push("Safe to spend right now: " + (anchorRec ? anonMoney(B.safeToSpend(s)) : "unknown; no balance confirmed"));
     L.push("Total budgeted this month: " + anonMoney(B.totalBudgeted(s)));
-    L.push("Unpaid credit this month: " + anonMoney(B.totalUnpaidCredit(s)));
+    L.push("Unpaid card spending: " + anonMoney(B.totalUnpaidCredit(s)));
     L.push("Cash available to cover that credit: " + anonMoney(B.cashToCover(s)));
     const dayInfo = B.monthDayInfo(s);
     L.push("Progress through the month: day " + dayInfo.day + " of " + dayInfo.daysInMonth + " (" + dayInfo.pct + "%)");
@@ -10636,6 +11508,12 @@ const UI = (() => {
         if (!form) return;
         const hidden = form.querySelector('[data-edit-field="frequency"]');
         if (hidden) hidden.value = el.dataset.freq;
+        const show = {
+          day: el.dataset.freq !== "weekly" && el.dataset.freq !== "biweekly",
+          date: el.dataset.freq === "weekly" || el.dataset.freq === "biweekly",
+          second: el.dataset.freq === "semimonthly"
+        };
+        form.querySelectorAll("[data-when]").forEach(f => { f.style.display = show[f.dataset.when] ? "" : "none"; });
         form.querySelectorAll("[data-action=edit-freq]").forEach(c => c.classList.remove("active"));
         el.classList.add("active");
       });
@@ -10658,33 +11536,54 @@ const UI = (() => {
     const monthScoped = form.dataset.editScope === "month";
     const typedAmount = Util.parseMoney(values.amount);
     const patch = {};
+    // The record's own dates, however often it lands.
+    const withDates = (was, next) => {
+      const engineKind = kind === "income" ? "incomeFrequency" : "billFrequency";
+      const before = BudgetEngine[engineKind](was), after = BudgetEngine[engineKind](next);
+      const second = parseInt(values.secondDay, 10);
+      delete next.secondDay;
+      if (after.id === "semimonthly" && second >= 1 && second <= 31) next.secondDay = second;
+      if (!BudgetEngine.countsInDays(after)) {
+        ["nextDate", "nextDateSetOn", "priorDate"].forEach(k => { delete next[k]; });
+        return next;
+      }
+      return BudgetEngine.withNextDate(next, values.nextDate, BudgetEngine.countsInDays(before));
+    };
+    if ((values.frequency === "weekly" || values.frequency === "biweekly") && !BudgetEngine.isRealDate(values.nextDate)) {
+      alert("ENTER THE NEXT DATE THIS LANDS ON");
+      return;
+    }
     if (kind === "income") {
       const freqOk = BudgetEngine.INCOME_FREQUENCIES.some(f => f.id === values.frequency);
-      const arr = (s.income||[]).map(i => i.id === id ? {
+      const arr = (s.income||[]).map(i => i.id === id ? withDates(i, {
         ...i,
         label: (values.label||i.label).toUpperCase(),
         amount: monthScoped ? (Number(i.amount) || 0) : (Util.parseMoney(values.amount) || 0),
         dueDateOfMonth: parseInt(values.dueDateOfMonth,10) || 1,
         frequency: freqOk ? values.frequency : BudgetEngine.incomeFrequency(i).id
-      } : i);
+      }) : i);
       patch.income = arr;
+      // Before the amount: it is stored by date number, and this is what decides
+      // which date has which number.
+      Object.assign(patch, BudgetEngine.reschedulePatch(s, "income", (s.income||[]).find(i => i.id === id), arr.find(i => i.id === id)));
       if (monthScoped) {
-        Object.assign(patch, BudgetEngine.monthAmountPatch(s, "income", arr.find(i => i.id === id), typedAmount));
+        Object.assign(patch, BudgetEngine.monthAmountPatch({ ...s, ...patch }, "income", arr.find(i => i.id === id), typedAmount));
       }
     } else if (kind === "bill" || kind === "savings") {
       // Same guard as income: an unrecognised cadence falls back to what the
       // bill already had rather than writing something the engine can't read.
       const freqOk = BudgetEngine.BILL_FREQUENCIES.some(f => f.id === values.frequency);
-      const arr = (s.bills||[]).map(b => b.id === id ? {
+      const arr = (s.bills||[]).map(b => b.id === id ? withDates(b, {
         ...b,
         label: (values.label||b.label).toUpperCase(),
         amount: monthScoped ? (Number(b.amount) || 0) : (Util.parseMoney(values.amount) || 0),
         dueDateOfMonth: parseInt(values.dueDateOfMonth,10) || 1,
         frequency: freqOk ? values.frequency : BudgetEngine.billFrequency(b).id
-      } : b);
+      }) : b);
       patch.bills = arr;
+      Object.assign(patch, BudgetEngine.reschedulePatch(s, "bill", (s.bills||[]).find(b => b.id === id), arr.find(b => b.id === id)));
       if (monthScoped) {
-        Object.assign(patch, BudgetEngine.monthAmountPatch(s, "bill", arr.find(b => b.id === id), typedAmount));
+        Object.assign(patch, BudgetEngine.monthAmountPatch({ ...s, ...patch }, "bill", arr.find(b => b.id === id), typedAmount));
       }
     } else if (kind === "spending") {
       const arr = (s.spendingCategories||[]).map(c => c.id === id ? {
@@ -10990,13 +11889,13 @@ const UI = (() => {
   // Screenshots are read as one statement rather than one import each. Joining
   // them keeps a date heading at the top of one screenshot governing the rows
   // that spill onto the next, and the running-balance chain stays continuous
-  // across the seam. Overlapping shots are harmless — the same duplicate check
-  // the other paths use catches the repeats.
+  // across the seam. The form feed marks where one ends and the next begins, so
+  // rows showing in two of them are recognised as one (see repeatedRows).
   function onShotsSubmit(s) {
     const text = importFlow.shots
       .filter(x => x.status === "done")
       .map(x => x.text)
-      .join("\n");
+      .join("\n\f");
     if (!text.trim()) {
       importFlow.error = "NOTHING WAS READ FROM THOSE SCREENSHOTS";
       render();
@@ -11221,10 +12120,12 @@ const UI = (() => {
       render();
       return;
     }
-    const existing = s.transactions || [];
+    // Each stored purchase answers for one row; see takeExactDupe.
+    const existing = (s.transactions || []).slice();
     const mmap = s.merchantMap || {};
     const rows = [];
-    for (const it of items) {
+    const repeats = ImportEngine.repeatedRows(items, importFlow.kind);
+    for (const [at, it] of items.entries()) {
       const signed = Number(it.amount) || 0;
       const isNeg = signed < 0;
       // With negativeIsPurchase: negative = purchase, positive = deposit.
@@ -11245,10 +12146,14 @@ const UI = (() => {
       }
       const cand = { date: it.date, amount: absAmt, description: cleanedDesc };
       let skipped = false, skipReason = "";
+      if (repeats[at]) {
+        skipped = true;
+        skipReason = "SAME ROW TWICE IN THIS IMPORT; UN-SKIP IF BOTH ARE REAL";
+      }
       // Deposits never become transactions. If one matches an expected income
       // source, flag it so commit can clear that source instead.
       let incomeMatch = null;
-      if (isDeposit) {
+      if (isDeposit && !skipped) {
         skipped = true;
         skipReason = "DEPOSIT; SKIPPED";
         // A previously confirmed answer wins: never ask the same question twice.
@@ -11272,7 +12177,7 @@ const UI = (() => {
           }
         }
       }
-      if (!skipped && ImportEngine.isExactDupe(cand, existing)) {
+      if (!skipped && ImportEngine.takeExactDupe(cand, existing)) {
         skipped = true;
         skipReason = "ALREADY LOGGED";
       }
@@ -11596,6 +12501,8 @@ const UI = (() => {
         source: "import"
       };
       if (r.merchantKey) entry.merchantKey = r.merchantKey;
+      const slot = BudgetEngine.landingIndexFor(s, src, r.date, existingLog.concat(newIncome));
+      if (slot !== undefined) entry.landingIndex = slot;
       // Two-tier dupe check against the income log itself.
       if (incomeLogDupe(entry, existingLog.concat(newIncome))) continue;
       newIncome.push(entry);
@@ -11625,12 +12532,11 @@ const UI = (() => {
       const m = r.billMatch;
       if (!m) continue;
       if (!(m.tier === "exact" || m.answer === "yes")) continue;
-      const monthYM = String(r.date || "").slice(0, 7) || s.currentMonth;
       const txnId = keptAs[r.id] || r.id;
-      const key = BudgetEngine.billKeyForPayment({ ...s, billsPaid: billsPaidPatch }, m.billId, r.date, txnId);
-      if (!key) continue;
-      const forMonth = { ...(billsPaidPatch[monthYM] || {}) };
-      forMonth[key] = {
+      const slot = BudgetEngine.billSlotForPayment({ ...s, billsPaid: billsPaidPatch }, m.billId, r.date, txnId);
+      if (!slot) continue;
+      const forMonth = { ...(billsPaidPatch[slot.month] || {}) };
+      forMonth[slot.key] = {
         paid: true,
         paidDate: r.date,
         amount: Math.round((Number(r.amount) || 0) * 100) / 100,
@@ -11640,7 +12546,7 @@ const UI = (() => {
         // keeps the balance from subtracting this payment twice.
         txnId: txnId
       };
-      billsPaidPatch[monthYM] = forMonth;
+      billsPaidPatch[slot.month] = forMonth;
       billsPaidCount++;
     }
 
@@ -11727,12 +12633,14 @@ const UI = (() => {
       <div class="inc-row">
         <div>
           <div class="inc-label">${Util.esc(p.label)}</div>
-          <div class="meta">SEEN IN ${p.months} MONTH${p.months === 1 ? "" : "S"}${p.confident ? "" : " · AMOUNT VARIES"}</div>
+          <div class="meta">SEEN IN ${p.months} MONTH${p.months === 1 ? "" : "S"}${p.confident ? "" : " · AMOUNT VARIES"}${p.frequency && p.frequency !== "monthly" ? ` · ${Util.esc(BudgetEngine.incomeFrequency(p).label)}` : ""}</div>
         </div>
         <div class="inc-amt">
           <input class="wiz-amt" data-action="wizard-edit" data-id="${Util.esc(p.id)}" data-field="amount" value="${Util.esc(String(amt))}" inputmode="decimal">
-          <span style="opacity:0.75;">DAY</span>
-          <input class="wiz-day" data-action="wizard-edit" data-id="${Util.esc(p.id)}" data-field="dueDateOfMonth" value="${Util.esc(String(day))}" inputmode="numeric">
+          ${p.nextDate
+            ? `<span style="opacity:0.75;">NEXT ${Util.esc(Util.fmtDateShort(BudgetEngine.nextDateFor(p, Util.todayISO())))}</span>`
+            : `<span style="opacity:0.75;">DAY</span>
+          <input class="wiz-day" data-action="wizard-edit" data-id="${Util.esc(p.id)}" data-field="dueDateOfMonth" value="${Util.esc(String(day))}" inputmode="numeric">`}
         </div>
         <button class="txn-check ${picked ? "checked" : ""}" data-action="wizard-pick" data-id="${Util.esc(p.id)}" aria-label="INCLUDE" data-learn="INCLUDE THIS IN YOUR BUDGET. ITEMS WITH A STEADY AMOUNT ARE TICKED FOR YOU; VARIABLE ONES ARE LEFT FOR YOU TO DECIDE."></button>
       </div>`;
@@ -11803,15 +12711,33 @@ const UI = (() => {
       return (p.label + " · DAY " + d).slice(0, 60);
     };
     let added = 0, updated = 0;
+    // How often it lands, on top of the amount and day. "Monthly" is only what
+    // is left when no other pattern fits, so it never overrules a cadence
+    // somebody chose.
+    let moved = s;
+    const withCadence = (kind, item, p, existing) => {
+      if (!p.frequency || p.frequency === "monthly") return existing ? item : { ...item, frequency: "monthly" };
+      let next = { ...item, frequency: p.frequency };
+      if (p.secondDay) next.secondDay = p.secondDay;
+      if (p.nextDate) next = BudgetEngine.withNextDate(next, BudgetEngine.nextDateFor(p, Util.todayISO()),
+        existing && BudgetEngine.countsInDays(kind === "income" ? BudgetEngine.incomeFrequency(item) : BudgetEngine.billFrequency(item)));
+      return next;
+    };
+    const update = (kind, list, hit, p, amt, day) => {
+      const next = withCadence(kind, { ...hit, amount: amt, dueDateOfMonth: day }, p, true);
+      moved = { ...moved, ...BudgetEngine.reschedulePatch(moved, kind, hit, next) };
+      list[list.indexOf(hit)] = next;
+      updated++;
+    };
     r.income.filter(p => picks[p.id]).forEach(p => {
       const amt = Math.round(valOf(p, "amount") * 100) / 100;
       const day = Math.min(28, Math.max(1, Math.round(valOf(p, "dueDateOfMonth")) || 1));
       const hit = income.find(i => !usedIncome.has(i.id) && fuzzyLabelMatch(i.label, p.label));
-      if (hit) { usedIncome.add(hit.id); hit.amount = amt; hit.dueDateOfMonth = day; updated++; }
+      if (hit) { usedIncome.add(hit.id); update("income", income, hit, p, amt, day); }
       else {
         const nid = Util.uuid();
         usedIncome.add(nid);
-        income.push({ id: nid, label: labelFor(p, r.income), amount: amt, dueDateOfMonth: day });
+        income.push(withCadence("income", { id: nid, label: labelFor(p, r.income), amount: amt, dueDateOfMonth: day }, p, false));
         added++;
       }
     });
@@ -11819,11 +12745,11 @@ const UI = (() => {
       const amt = Math.round(valOf(p, "amount") * 100) / 100;
       const day = Math.min(28, Math.max(1, Math.round(valOf(p, "dueDateOfMonth")) || 1));
       const hit = bills.find(b => !usedBills.has(b.id) && fuzzyLabelMatch(b.label, p.label));
-      if (hit) { usedBills.add(hit.id); hit.amount = amt; hit.dueDateOfMonth = day; updated++; }
+      if (hit) { usedBills.add(hit.id); update("bill", bills, hit, p, amt, day); }
       else {
         const nid = Util.uuid();
         usedBills.add(nid);
-        bills.push({ id: nid, label: labelFor(p, r.bills), amount: amt, dueDateOfMonth: day, category: "bill" });
+        bills.push(withCadence("bill", { id: nid, label: labelFor(p, r.bills), amount: amt, dueDateOfMonth: day, category: "bill" }, p, false));
         added++;
       }
     });
@@ -11838,7 +12764,11 @@ const UI = (() => {
       finalBills = bills.filter(b => Number(b.amount) > 0 || usedBills.has(b.id));
     }
     try {
-      await DataService.update({ income: finalIncome, bills: finalBills });
+      const patch = { income: finalIncome, bills: finalBills };
+      ["incomeLog", "incomeLandingEdits", "billsPaid", "billAmounts", "billOccEdits"].forEach(k => {
+        if (moved[k] !== s[k]) patch[k] = moved[k];
+      });
+      await DataService.update(patch);
       resetImportFlow();
       importMenuOpen = false;
       currentTab = "log";
@@ -12652,7 +13582,11 @@ const UI = (() => {
     const mode = which === "safe" ? "safe" : "tight";
     const r = BudgetEngine.shortfallReport(s, mode);
     const isSafe = mode === "safe";
-    const money = (n, d) => Util.esc(Util.fmtMoney(n, d == null ? 0 : d));
+    // Every row to the same precision as the rows need, so they add up to the
+    // totals under them.
+    const places = Util.centsNeeded([r.balance, r.available, r.claimed, r.amount]
+      .concat(r.incoming.map(e => e.amount), r.claims.map(c => c.amount)));
+    const money = (n, d) => Util.esc(Util.fmtMoney(n, d == null ? places : d));
     // Dates come off the walk as full ISO now, because the low point can fall
     // in next month and a bare day number could not say which.
     const dayLabel = iso => Util.esc(Util.fmtDateShort(iso));
@@ -12821,15 +13755,15 @@ const UI = (() => {
       el.addEventListener("click", async () => {
         const id = el.dataset.id;
         await toggleBillPaid(s, id);
-        // A tick that can't be resolved on its own raises the "is this that
-        // payment?" prompt, and that prompt only draws on the Bills tab. Rather
-        // than leave the tap looking like it did nothing, hand the user over to
-        // where the question is waiting.
+        // A tick that needs an answer raises a prompt, and that prompt only
+        // draws on the Bills tab. Rather than leave the tap looking like it did
+        // nothing, hand the user over to where the question is waiting.
         if (billLinkPrompts[id]) {
-          const bill = (s.bills || []).find(b => b && b.id === id);
+          const found = BudgetEngine.billOccurrenceFor(s, id, s.currentMonth);
+          if (found) billExpanded[found.bill.id] = true;
           shortfallOpen = false;
           currentTab = "bills";
-          billsSubTab = bill && bill.category === "savings" ? "savings" : "bills";
+          billsSubTab = found && found.bill.category === "savings" ? "savings" : "bills";
           render();
         }
       });
@@ -12842,11 +13776,12 @@ const UI = (() => {
   function openPaydayForm(s, incomeId, landingIndex) {
     const src = (s.income || []).find(i => i.id === incomeId);
     if (!src) return;
-    const paid = (s.billsPaid || {})[s.currentMonth] || {};
     const savings = {};
-    (s.bills || []).filter(b => b.category === "savings").forEach(b => {
-      if (paid[b.id] && paid[b.id].paid) return;
-      savings[b.id] = { on: false, amount: String(Math.round((Number(b.amount) || 0) * 100) / 100) };
+    BudgetEngine.billProgress(s).bills.filter(r => r.savings).forEach(r => {
+      // The next one still to be moved, so a weekly transfer with one week
+      // ticked still offers the others.
+      const next = r.occs.find(o => !o.paid);
+      if (next) savings[next.key] = { on: false, amount: String(Math.round(next.amount * 100) / 100) };
     });
     // Which pay day just landed. The tithe question, and the record it writes,
     // belong to that one landing rather than to the source as a whole — the
@@ -12888,7 +13823,7 @@ const UI = (() => {
     const planRows = plan.filter(p => p.add > 0).map(p => `
         <div class="cat-txn">
           <span class="cat-txn-note">${Util.esc(p.label)}</span>
-          <span class="cat-txn-amt">+ ${Util.esc(Util.fmtMoney(p.add, 0))}</span>
+          <span class="cat-txn-amt">+ ${Util.esc(Util.fmtMoney(p.add, Util.centsNeeded(plan.map(x => x.add))))}</span>
         </div>`).join("");
 
     const titheOn = BudgetEngine.titheEnabled(s);
@@ -12923,7 +13858,7 @@ const UI = (() => {
           <div class="meta" style="margin-top:8px;">YOU'VE BEEN PAID ${Util.esc(Util.fmtMoney(BudgetEngine.receivedIncome(s), 0))} OF AN EXPECTED ${Util.esc(Util.fmtMoney(BudgetEngine.totalIncome(s), 0))} THIS MONTH · ${pct}%</div>
           <!-- Amounts sit here rather than inside the chips: three chips long
                enough to carry a figure each overflow the row on a phone. -->
-          <div class="meta" style="margin-top:8px; opacity:0.8;">MY SHARE SETS ASIDE ${Util.esc(Util.fmtMoney(shareTotal, 0))} NOW · EVERYTHING SETS ASIDE ${Util.esc(Util.fmtMoney(fullTotal, 0))}</div>
+          <div class="meta" style="margin-top:8px; opacity:0.8;">MY SHARE SETS ASIDE ${Util.esc(Util.fmtExact(shareTotal))} NOW · EVERYTHING SETS ASIDE ${Util.esc(Util.fmtExact(fullTotal))}</div>
           <div class="chips" style="margin-top:12px;">
             <button class="chip ${f.fundMode === "share" ? "active" : ""}" data-action="payday-mode" data-mode="share">MY SHARE</button>
             <button class="chip ${f.fundMode === "full" ? "active" : ""}" data-action="payday-mode" data-mode="full">EVERYTHING</button>
@@ -12937,7 +13872,7 @@ const UI = (() => {
         ${showTithe ? `
         <div style="margin-top:28px;">
           <div class="sub-label">2 · TITHE</div>
-          <div class="meta" style="margin-top:8px;">${BudgetEngine.tithePercent(s)}% OF THIS PAYCHECK IS ${Util.esc(Util.fmtMoney(titheAmt, 0))}.</div>
+          <div class="meta" style="margin-top:8px;">${BudgetEngine.tithePercent(s)}% OF THIS PAYCHECK IS ${Util.esc(Util.fmtExact(titheAmt))}.</div>
           <div class="chips" style="margin-top:12px;">
             <button class="chip ${f.tithe ? "active" : ""}" data-action="payday-tithe" data-on="1">GIVEN</button>
             <button class="chip ${f.tithe ? "" : "active"}" data-action="payday-tithe" data-on="">NOT YET</button>
@@ -12949,7 +13884,8 @@ const UI = (() => {
           <div class="sub-label">${showTithe ? "3" : "2"} · SAVINGS</div>
           <div class="meta" style="margin-top:8px;">HAVE YOU MOVED ANY ACROSS YET? TICK ONLY WHAT ACTUALLY LEFT YOUR CHECKING.</div>
           ${savingsIds.map(id => {
-            const b = (s.bills || []).find(x => x.id === id) || {};
+            const found = BudgetEngine.billOccurrenceFor(s, id, s.currentMonth);
+            const b = found ? found.bill : {};
             const row = f.savings[id];
             return `
             <div style="margin-top:14px;">
@@ -12960,6 +13896,15 @@ const UI = (() => {
             </div>`;
           }).join("")}
         </div>` : ""}
+
+        ${(showTithe && f.tithe) || (showSavings && savingsIds.some(id => f.savings[id].on)) ? (BudgetEngine.hasAnchor(s) ? `
+        <div style="margin-top:28px;">
+          <div class="sub-label">HAD THAT ALREADY LEFT WHEN YOU CONFIRMED YOUR BALANCE ON ${Util.esc(Util.fmtDateShort(BudgetEngine.latestAnchor(s).date))}?</div>
+          <div class="chips" style="margin-top:12px;" data-learn="MONEY THAT WAS GONE BEFORE YOU CONFIRMED YOUR BALANCE IS ALREADY OUT OF IT, SO IT ISN'T TAKEN OUT AGAIN.">
+            <button class="chip ${f.before ? "" : "active"}" data-action="payday-before" data-on="">NO, SINCE THEN</button>
+            <button class="chip ${f.before ? "active" : ""}" data-action="payday-before" data-on="1">YES, BEFORE</button>
+          </div>
+        </div>` : "") : ""}
 
         ${f.error ? `<div class="text-danger meta" style="margin-top:16px;">${Util.esc(f.error)}</div>` : ""}
         <button class="cta big" style="margin-top:28px;" data-action="payday-save">→ ${f.fundingOnly ? "SET IT ASIDE" : "DONE"}</button>
@@ -12972,6 +13917,9 @@ const UI = (() => {
     });
     overlay.querySelectorAll("[data-action=payday-tithe]").forEach(el => {
       el.addEventListener("click", () => { paydayForm.tithe = !!el.dataset.on; render(); });
+    });
+    overlay.querySelectorAll("[data-action=payday-before]").forEach(el => {
+      el.addEventListener("click", () => { paydayForm.before = !!el.dataset.on; render(); });
     });
     overlay.querySelectorAll("[data-action=payday-savings-toggle]").forEach(el => {
       el.addEventListener("click", () => {
@@ -13018,6 +13966,9 @@ const UI = (() => {
 
     const allPaid = { ...(s.billsPaid || {}) };
     const paidMonth = { ...(allPaid[month] || {}) };
+    const anchor = f.before ? BudgetEngine.latestAnchor(s) : null;
+    const paidDate = anchor ? anchor.date : Util.todayISO();
+    const paidAt = anchor ? BudgetEngine.num(anchor.createdAt) : Date.now();
     let touchedPaid = false;
     if (f.tithe && f.incomeId) {
       // Per pay day, under the id the Bills tab ticks, so the two screens
@@ -13029,11 +13980,11 @@ const UI = (() => {
       if (!(already && already.paid)) {
         // amount x percent lands in cents, so one round then /100 is exact.
         paidMonth[key] = {
-          paid: true, paidDate: Util.todayISO(),
+          paid: true, paidDate,
           amount: f.landing
             ? Math.round(f.landing.share * 100) / 100
             : Math.round(f.amount * BudgetEngine.tithePercent(s)) / 100,
-          createdAt: Date.now(), source: "payday", txnId: null
+          createdAt: paidAt, source: "payday", txnId: null
         };
         touchedPaid = true;
       }
@@ -13045,9 +13996,9 @@ const UI = (() => {
       const amt = parseFloat(String(row.amount).replace(/[^0-9.]/g, ""));
       if (!isFinite(amt) || amt <= 0) { badAmount = true; return; }
       paidMonth[id] = {
-        paid: true, paidDate: Util.todayISO(),
+        paid: true, paidDate,
         amount: Math.round(amt * 100) / 100,
-        createdAt: Date.now(), source: "payday", txnId: null
+        createdAt: paidAt, source: "payday", txnId: null
       };
       touchedPaid = true;
     });
