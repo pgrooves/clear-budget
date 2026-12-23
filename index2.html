@@ -453,6 +453,7 @@
 </style>
 </head>
 <body>
+<div role="note" style="position:sticky;top:0;z-index:99999;padding:12px 16px;background:#1a3a8c;color:#ccff33;font:600 12px/1.5 Inter,Arial,sans-serif;letter-spacing:0.1em;text-align:center;">OLD VERSION, KEPT TO LOOK AT. NOTHING YOU CHANGE HERE IS SAVED. <a href="index.html" style="color:#ccff33;">OPEN THE CURRENT APP →</a></div>
 <div id="root"></div>
 <script>
 "use strict";
@@ -585,11 +586,9 @@ const DataService = (() => {
     try { return localStorage.getItem(HOUSEHOLD_KEY); } catch (e) { return null; }
   }
   function setHouseholdIdLocal(id) {
-    try { localStorage.setItem(HOUSEHOLD_KEY, id); } catch (e) {}
     currentId = id;
   }
   function clearHouseholdId() {
-    try { localStorage.removeItem(HOUSEHOLD_KEY); } catch (e) {}
     if (unsub) { try { unsub(); } catch (e) {} unsub = null; }
     currentDoc = null;
     currentId = null;
@@ -623,14 +622,11 @@ const DataService = (() => {
   function get() { return currentDoc; }
   function getId() { return currentId; }
 
-  function set(data) {
-    if (!db || !currentId) return Promise.reject(new Error("no household"));
-    return db.collection("households").doc(currentId).set(data);
-  }
-  function update(patch) {
-    if (!db || !currentId) return Promise.reject(new Error("no household"));
-    return db.collection("households").doc(currentId).update(patch);
-  }
+  // An old version, kept to look at. It reads the same household as the current
+  // app, whose figures it works out the old way, so it saves nothing: not to
+  // the household, and not the household code the two share on this device.
+  function set() { return Promise.reject(new Error("view only: old version")); }
+  function update() { return Promise.reject(new Error("view only: old version")); }
   async function checkExists(id) {
     if (!db) throw new Error("firestore unavailable");
     const snap = await db.collection("households").doc(id).get();

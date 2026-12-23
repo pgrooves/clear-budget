@@ -951,7 +951,7 @@
 
 // Build version. Surfaced in Settings > HOUSEHOLD so a stale cache is diagnosable.
 // Bump every round.
-const APP_VERSION = "V64";
+const APP_VERSION = "V65";
 
 /* ============================================================
    FIREBASE INIT
@@ -1303,8 +1303,8 @@ const BudgetEngine = (() => {
     { id: "biweekly",   label: "EVERY 2 WKS", perMonth: 26 / 12, everyDays: 14 },
     { id: "semimonthly",label: "TWICE A MO",  perMonth: 2,       everyDays: 15 },
     { id: "monthly",    label: "MONTHLY",     perMonth: 1,       everyDays: 0 },
-    { id: "quarterly",  label: "QUARTERLY",   perMonth: 1 / 3,   everyDays: 0 },
-    { id: "yearly",     label: "YEARLY",      perMonth: 1 / 12,  everyDays: 0 }
+    { id: "quarterly",  label: "QUARTERLY",   perMonth: 1 / 3,   everyDays: 0, everyMonths: 3 },
+    { id: "yearly",     label: "YEARLY",      perMonth: 1 / 12,  everyDays: 0, everyMonths: 12 }
   ];
   function incomeFrequency(inc) {
     const id = inc && inc.frequency;
@@ -1317,17 +1317,22 @@ const BudgetEngine = (() => {
   function totalIncome(s) {
     return (s.income || []).reduce((a, i) => a + incomeMonthlyAmount(i), 0);
   }
+  // What this month in particular should bring. A yearly bonus is worth a
+  // twelfth of itself in the budget, but it arrives whole, in one month.
+  function expectedIncome(s) {
+    return (s.income || []).reduce((a, i) => a + (incomeFrequency(i).everyMonths
+      ? landingsForMonth(s, i, s.currentMonth).reduce((x, l) => x + l.amount, 0) : incomeMonthlyAmount(i)), 0);
+  }
   // The days a source actually pays within a month, earliest first, and what
   // lands each time. A month is not one paycheck: where a fortnightly earner's
   // paydays sit relative to the bills is the whole point of the cash-flow walk,
   // so every landing has to be its own dated event.
   function incomeLandings(inc, lastDay, ym) {
     const freq = incomeFrequency(inc);
-    // Monthly and rarer. Quarterly and yearly have no payday in most months,
-    // so they keep contributing their averaged monthly share rather than
-    // implying a lump sum that isn't coming.
-    const each = freq.perMonth >= 1 ? num(inc && inc.amount) : cents(incomeMonthlyAmount(inc));
-    return cadenceDays(inc, freq, lastDay, ym).map(day => ({ day, amount: each }));
+    // Quarterly or yearly with no date yet: nobody knows which month, and money
+    // that may not be coming is not counted as on its way.
+    if (freq.everyMonths && !isRealDate(inc && inc.nextDate)) return [];
+    return cadenceDays(inc, freq, lastDay, ym).map(day => ({ day, amount: num(inc && inc.amount) }));
   }
   function cents(n) { return Math.round(num(n) * 100) / 100; }
 
@@ -1336,6 +1341,8 @@ const BudgetEngine = (() => {
      from a day of the month started the count again on every 1st, so a
      fortnightly earner got anywhere from 12 to 35 pay days a year instead of
      26, and almost never on the right date.
+
+     Quarterly and yearly items need one too, to say which months they land in.
 
      So a weekly or fortnightly item carries nextDate, one real date it lands
      on, and every other date is counted from that. Nothing without one changes:
@@ -1357,6 +1364,11 @@ const BudgetEngine = (() => {
   }
   function isRealDate(iso) { return isFinite(dayNumber(iso)); }
   function countsInDays(freq) { return freq.everyDays > 0 && freq.everyDays < 15; }
+  // Every cadence that is counted from a real date rather than a day of the month.
+  function usesDate(freq) { return countsInDays(freq) || !!freq.everyMonths; }
+  function monthsBetween(a, b) {
+    return (Number(b.slice(0, 4)) - Number(a.slice(0, 4))) * 12 + Number(b.slice(5, 7)) - Number(a.slice(5, 7));
+  }
   function frequencyOf(item) {
     return INCOME_FREQUENCIES.find(f => f.id === (item && item.frequency)) || INCOME_FREQUENCIES.find(f => f.id === "monthly");
   }
@@ -1378,6 +1390,10 @@ const BudgetEngine = (() => {
       const n = freq.everyDays;
       const start = from ? 1 + (((dayNumber(from) - dayNumber(ym + "-01")) % n) + n) % n : first;
       for (let d = start; d <= last; d += n) days.push(d);
+    } else if (freq.everyMonths && isRealDate(item && item.nextDate) && ym) {
+      const from = countFrom(item, ym);
+      const gap = from ? monthsBetween(from, ym) : -1;
+      if (gap >= 0 && gap % freq.everyMonths === 0) days.push(Math.min(last, Number(from.slice(8, 10))));
     } else if (freq.id === "semimonthly") {
       // Twice a month is a pair of fixed dates, not a 15-day cycle: stepping it
       // would fit a third landing into a 31-day month and overstate the year.
@@ -1393,18 +1409,27 @@ const BudgetEngine = (() => {
   }
   // A date the count reaches but the item had not started by. See nextDateSetOn.
   function beforeStart(item, dateISO) {
-    if (!countsInDays(frequencyOf(item)) || !isRealDate(item && item.nextDate)) return false;
+    if (!usesDate(frequencyOf(item)) || !isRealDate(item && item.nextDate)) return false;
     if (dateISO >= item.nextDate) return false;
     return !(isRealDate(item.nextDateSetOn) && dateISO < item.nextDateSetOn);
   }
-  // Weekly or fortnightly with no real date yet, so its dates are a guess.
+  // Counted from a real date and there isn't one yet, so its dates are a guess.
   function needsNextDate(item) {
-    return countsInDays(frequencyOf(item)) && !isRealDate(item && item.nextDate);
+    return usesDate(frequencyOf(item)) && !isRealDate(item && item.nextDate);
   }
   // The first date on or after `fromISO`, or null when no real date is known.
   function nextDateFor(item, fromISO) {
     const freq = frequencyOf(item);
-    if (!countsInDays(freq) || !isRealDate(item && item.nextDate)) return null;
+    if (!usesDate(freq) || !isRealDate(item && item.nextDate)) return null;
+    if (freq.everyMonths) {
+      if (!(fromISO > item.nextDate)) return item.nextDate;
+      let ym = item.nextDate.slice(0, 7), date = item.nextDate;
+      for (let n = 0; date < fromISO && n < 600; n++) {
+        for (let k = 0; k < freq.everyMonths; k++) ym = Util.nextMonthYM(ym);
+        date = isoOf(ym, Number(item.nextDate.slice(8, 10)));
+      }
+      return date;
+    }
     const a = dayNumber(item.nextDate), from = Math.max(a, dayNumber(fromISO));
     return new Date((a + Math.ceil((from - a) / freq.everyDays) * freq.everyDays) * 86400000).toISOString().slice(0, 10);
   }
@@ -1413,7 +1438,7 @@ const BudgetEngine = (() => {
   function withNextDate(item, dateISO, existing) {
     const out = { ...item };
     const today = Util.todayISO();
-    if (!countsInDays(frequencyOf(item)) || !isRealDate(dateISO)) return out;
+    if (!usesDate(frequencyOf(item)) || !isRealDate(dateISO)) return out;
     if (nextDateFor(item, today) === dateISO) return out;
     if (isRealDate(item.nextDate)) out.priorDate = item.nextDate;
     out.nextDate = dateISO;
@@ -1463,7 +1488,14 @@ const BudgetEngine = (() => {
     const month = ym || (s && s.currentMonth);
     const last = daysInMonthOf(month);
     const edits = ((s && s.incomeLandingEdits) || {})[month] || {};
-    const slots = incomeLandings(inc, last, safeYM(month)).map((l, index) => {
+    let lands = incomeLandings(inc, last, safeYM(month));
+    // Already logged in a month it is not counted in: still shown, so it can be
+    // unticked.
+    if (!lands.length && incomeFrequency(inc).everyMonths) {
+      const got = (s.incomeLog || []).find(e => e && e.incomeId === inc.id && e.month === month && !(e.landingIndex < 0));
+      if (got) lands = [{ day: dayWithin(got.date, month), amount: num(inc.amount) }];
+    }
+    const slots = lands.map((l, index) => {
       const key = incomeLandingKey(inc, index);
       const edit = edits[key] || null;
       // A moved pay day keeps its index, so the entry occupying that slot —
@@ -1508,6 +1540,9 @@ const BudgetEngine = (() => {
     // by key, never by position — see landingForKey and toggleIncomeCleared.
     return slots.filter(l => everyDate || l.entry || !l.early).sort((a, b) => a.day - b.day || a.index - b.index);
   }
+  function dayWithin(iso, ym) {
+    return String(iso || "").slice(0, 7) === ym ? Number(iso.slice(8, 10)) : 1;
+  }
   // Resolve a landing key back to its source and landing. Accepts a bare
   // income id too, which is landing zero.
   function landingForKey(s, key, ym) {
@@ -1522,7 +1557,7 @@ const BudgetEngine = (() => {
   // The day an item first lands in a month, for sorting. Undated goes last.
   function firstDayIn(item, ym) {
     const freq = frequencyOf(item);
-    if (countsInDays(freq) && isRealDate(item.nextDate)) {
+    if (usesDate(freq) && isRealDate(item.nextDate)) {
       const days = cadenceDays(item, freq, daysInMonthOf(ym), safeYM(ym));
       return days.find(d => !beforeStart(item, isoOf(ym, d))) || 99;
     }
@@ -1555,6 +1590,10 @@ const BudgetEngine = (() => {
   function tithe(s) {
     if (!titheEnabled(s)) return 0;
     return totalIncome(s) * tithePercent(s) / 100;
+  }
+  // The same rate on what this month in particular should bring.
+  function titheExpected(s) {
+    return titheEnabled(s) ? expectedIncome(s) * tithePercent(s) / 100 : 0;
   }
   // Money actually received this month, per the income log. This is the basis
   // for safeToSpend; totalIncome stays the EXPECTED basis so Budgeted and the
@@ -1726,8 +1765,7 @@ const BudgetEngine = (() => {
      lands weekly is not a date, so a single amount and a single due day cannot
      say what any particular week cost. Whoever pays an hourly cleaner is
      entering a different figure every week, against a specific visit. */
-  const BILL_FREQUENCIES = INCOME_FREQUENCIES.filter(
-    f => ["weekly", "biweekly", "semimonthly", "monthly"].indexOf(f.id) >= 0);
+  const BILL_FREQUENCIES = INCOME_FREQUENCIES;
   function billFrequency(b) {
     const id = b && b.frequency;
     return BILL_FREQUENCIES.find(f => f.id === id) || BILL_FREQUENCIES.find(f => f.id === "monthly");
@@ -1746,6 +1784,8 @@ const BudgetEngine = (() => {
     const last = daysInMonthOf(month);
     const days = cadenceDays(bill, freq, last, safeYM(month));
     const paid = (s.billsPaid || {})[month] || {};
+    // Already ticked in a month it is not counted in: still shown.
+    if (!days.length && freq.everyMonths && paid[bill.id]) days.push(dayWithin(paid[bill.id].paidDate, month));
     const over = (s.billAmounts || {})[month] || {};
     const edits = (s.billOccEdits || {})[month] || {};
     return days.map((day, index) => {
@@ -1836,12 +1876,15 @@ const BudgetEngine = (() => {
      { month, index, taken } or null when no pay day is close enough to say, or
      when the source has no dates that can be relied on. */
   const NEAR_DAYS = 5;
+  // A bonus or a yearly premium can be weeks either side of its date, and there
+  // is no other one nearby to mistake it for.
+  const NEAR_RARE = 31;
   function nearestLanding(s, inc, dateISO, log) {
     if (!inc || !isRealDate(dateISO)) return null;
     const freq = incomeFrequency(inc);
-    if (freq.perMonth < 1 || !(num(inc.dueDateOfMonth) > 0)) return null;
-    if (countsInDays(freq) && !isRealDate(inc.nextDate)) return null;
-    const near = countsInDays(freq) ? halfCycle(freq) : NEAR_DAYS;
+    if (!(num(inc.dueDateOfMonth) > 0)) return null;
+    if (usesDate(freq) && !isRealDate(inc.nextDate)) return null;
+    const near = countsInDays(freq) ? halfCycle(freq) : freq.everyMonths ? NEAR_RARE : NEAR_DAYS;
     const view = log ? { ...s, incomeLog: log } : s;
     const month = dateISO.slice(0, 7);
     const hits = [];
@@ -1875,7 +1918,7 @@ const BudgetEngine = (() => {
     if (paycheckLogged(inc, dateISO, entries)) return null;
     // On real dates, one that is near none of them must not fill a pay day that
     // is still to come.
-    return countsInDays(incomeFrequency(inc)) && isRealDate(inc.nextDate) ? { month, landingIndex: -1 } : { month };
+    return usesDate(incomeFrequency(inc)) && isRealDate(inc.nextDate) ? { month, landingIndex: -1 } : { month };
   }
   /* The billsPaid slot a payment belongs to, as { month, key }, or null when it
      is already accounted for. The nearest unpaid date wins, and that includes a
@@ -1900,7 +1943,7 @@ const BudgetEngine = (() => {
     const bill = (s.bills || []).find(b => b && b.id === billId);
     if (!bill) return null;
     const counted = countsInDays(billFrequency(bill));
-    const near = (counted && halfCycle(billFrequency(bill))) || NEAR_DAYS;
+    const near = (counted && halfCycle(billFrequency(bill))) || (billFrequency(bill).everyMonths ? NEAR_RARE : NEAR_DAYS);
     const gap = x => daysApart(x.date, dateISO);
     const slotsIn = m => billOccurrences(s, bill, m, true).map(o => ({ month: m, key: o.key, date: o.date, rec: o.rec }));
     const slots = slotsIn(month);
@@ -2096,13 +2139,18 @@ const BudgetEngine = (() => {
     return (s.bills || []).reduce(
       (a, b) => a + billOccurrences(s, b).reduce((x, o) => x + o.amount, 0), 0);
   }
+  // The bills in an average month: a yearly one is a twelfth of itself.
+  function averageBills(s) {
+    return (s.bills || []).reduce((a, b) => a + (billFrequency(b).everyMonths ? num(b.amount) * billFrequency(b).perMonth
+      : billOccurrences(s, b).reduce((x, o) => x + o.amount, 0)), 0);
+  }
   /* One answer to "how far through the bills are we", for every screen that
      asks. Each used to look at a bill's first date only, so a weekly bill with
      one week paid read as cleared with three still to go. */
   function billProgress(s, today) {
     const now = today || Util.todayISO();
     const soon = isoAddDays(now, 7);
-    const out = { bills: [], paidTotal: 0, remaining: 0, cleared: 0, overdue: [], dueSoon: [] };
+    const out = { bills: [], paidTotal: 0, remaining: 0, cleared: 0, count: 0, overdue: [], dueSoon: [] };
     // Seven days from the 28th runs into next month.
     const after = Util.nextMonthYM(s.currentMonth);
     (s.bills || []).forEach(b => {
@@ -2112,11 +2160,13 @@ const BudgetEngine = (() => {
         bill: b, savings: b.category === "savings", occs, done: occs.length - left.length,
         paid: occs.reduce((a, o) => a + (o.paid ? num(o.rec.amount) : 0), 0),
         left: left.reduce((a, o) => a + o.amount, 0),
-        cleared: !left.length
+        // A bill with no date this month is neither paid nor waiting.
+        cleared: occs.length > 0 && !left.length
       };
       out.bills.push(row);
       out.paidTotal += row.paid;
       out.remaining += row.left;
+      if (occs.length) out.count++;
       if (row.cleared) out.cleared++;
       if (row.savings || !(num(b.dueDateOfMonth) > 0)) return;
       left.forEach(o => {
@@ -2359,7 +2409,7 @@ const BudgetEngine = (() => {
       if (funded <= 0) return;
       const { debit, credit } = spent.get(k);
       const unpaid = list.reduce((a, o) => a + o.amount, 0);
-      let held = cents(Math.min(credit, Math.max(0, funded - debit)) - (credit - unpaid));
+      let held = cents(Math.min(Math.max(0, credit), Math.max(0, funded - Math.max(0, debit))) - Math.max(0, credit - unpaid));
       list.forEach(o => {
         o.setAside = Math.max(0, Math.min(o.amount, held));
         held = cents(held - o.setAside);
@@ -2417,6 +2467,25 @@ const BudgetEngine = (() => {
     const out = [];
     accounts.forEach(acc => {
       const open = [];
+      /* Money back is a purchase below zero. It comes off the newest spending in
+         its own category, then off whatever is oldest. What is left when there
+         is nothing to take it off is the card owing you, so it comes off what
+         is bought next. */
+      let owedBack = 0;
+      const giveBack = mv => {
+        let amount = -mv.amount;
+        const take = list => list.forEach(o => {
+          const cut = Math.min(amount, o.amount);
+          o.amount = cents(o.amount - cut);
+          amount = cents(amount - cut);
+        });
+        const same = open.filter(o => o.categoryId === mv.categoryId).reverse();
+        take(same.filter(o => o.month === mv.month));
+        take(same);
+        take(open);
+        for (let i = open.length - 1; i >= 0; i--) if (open[i].amount <= 0) open.splice(i, 1);
+        owedBack = cents(owedBack + amount);
+      };
       // `now`: a payment on the debt itself, made this month.
       const settle = (amount, now) => {
         while (amount > 0.004 && open.length) {
@@ -2430,13 +2499,29 @@ const BudgetEngine = (() => {
       acc.moves.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.order - b.order));
       acc.moves.forEach(mv => {
         if (mv.pays) settle(mv.amount, mv.offDebt);
-        else if (mv.amount > 0) open.push({
-          cardId: mv.cardId, month: mv.month, categoryId: mv.categoryId, amount: cents(mv.amount),
-          setAside: 0, debtId: acc.debtId, included: mv.included, date: mv.date, at: mv.at
-        });
-        else settle(-mv.amount);
+        else if (mv.amount > 0) {
+          const off = acc.debtId ? 0 : Math.min(owedBack, cents(mv.amount));
+          owedBack = cents(owedBack - off);
+          if (cents(mv.amount - off) > 0) open.push({
+            cardId: mv.cardId, month: mv.month, categoryId: mv.categoryId, amount: cents(mv.amount - off),
+            setAside: 0, debtId: acc.debtId, included: mv.included, date: mv.date, at: mv.at
+          });
+        }
+        else if (mv.amount < 0) giveBack(mv);
       });
-      open.forEach(o => out.push(o));
+      // On a linked card the refund came off the balance itself, so it is only
+      // still to be counted here if the purchases now come to more than that.
+      if (acc.debtId && owedBack > 0) {
+        const debt = (s.debts || []).find(d => d && d.id === acc.debtId);
+        const inside = open.filter(o => o.included).reduce((a, o) => a + o.amount, 0);
+        let over = Math.min(owedBack, cents(inside - Math.max(0, num(debt && debt.balance))));
+        open.filter(o => o.included).forEach(o => {
+          const cut = Math.max(0, Math.min(over, o.amount));
+          o.amount = cents(o.amount - cut);
+          over = cents(over - cut);
+        });
+      }
+      open.forEach(o => { if (o.amount > 0) out.push(o); });
     });
     // Across every card, so money set aside covers the oldest purchase first
     // whichever card it was made on.
@@ -3497,7 +3582,7 @@ const BudgetEngine = (() => {
     return (s.spendingCategories || []).reduce((a, c) => a + num(c.budgeted), 0);
   }
   function totalBudgeted(s) {
-    return billsSubtotal(s) + tithe(s) + totalDebtMins(s) + spendingBudgetedTotal(s);
+    return billsSubtotal(s) + titheExpected(s) + totalDebtMins(s) + spendingBudgetedTotal(s);
   }
   // What the budget leaves over once everything else is allocated. This is a
   // CAPACITY figure — the most you could put at debt if you spent nothing
@@ -3505,7 +3590,7 @@ const BudgetEngine = (() => {
   // promise, which is what made that date years too early. It is still worth
   // showing; it just is not what you are doing.
   function extraForDebt(s) {
-    return totalIncome(s) - tithe(s) - totalBills(s) - totalDebtMins(s) - spendingBudgetedTotal(s);
+    return totalIncome(s) - tithe(s) - averageBills(s) - totalDebtMins(s) - spendingBudgetedTotal(s);
   }
 
   /* ---------- WHAT YOU ACTUALLY PAY ----------
@@ -3651,7 +3736,14 @@ const BudgetEngine = (() => {
   // Floored at zero so overspending a category cannot swing the reservation
   // negative and hand the overspend back as if it were spendable.
   function categoryReserve(s, id) {
-    return Math.max(0, categoryFunded(s, id) - categorySpent(s, id));
+    // Debit and card apart: more back than was spent on one is not more set
+    // aside than was put there, and does not pay for what was spent on the other.
+    let debit = 0, card = 0;
+    (s.transactions || []).forEach(t => {
+      if (t.categoryId !== id || t.month !== s.currentMonth) return;
+      if (t.paymentType === "credit") card += num(t.amount); else debit += num(t.amount);
+    });
+    return Math.max(0, cents(categoryFunded(s, id) - Math.max(0, cents(debit)) - Math.max(0, cents(card))));
   }
   function totalUnspent(s) {
     return (s.spendingCategories || []).reduce((a, c) => a + categoryReserve(s, c.id), 0);
@@ -3665,7 +3757,7 @@ const BudgetEngine = (() => {
   // is what "fund my share" funds. Capped at 1 so a three-payday month cannot
   // push a category past what it asked for.
   function fundedShare(s) {
-    const expected = totalIncome(s);
+    const expected = expectedIncome(s);
     if (expected <= 0) return 0;
     return Math.min(1, receivedIncome(s) / expected);
   }
@@ -3860,7 +3952,8 @@ const BudgetEngine = (() => {
           if (!rec || rec.txnId !== next.id) return;
           const mine = old.categoryType === "bill" && old.categoryId === billOf(k);
           const left = next.categoryId !== old.categoryId && (mine || next.categoryType !== "spending");
-          if (left && next.categoryId !== billOf(k)) {
+          if (!(num(next.amount) > 0)) put(m, k, null);
+          else if (left && next.categoryId !== billOf(k)) {
             put(m, k, null);
             const merchant = merchantOf(next);
             if (merchant && billMap[merchant] === billOf(k)) { delete billMap[merchant]; relearned = true; }
@@ -3870,6 +3963,8 @@ const BudgetEngine = (() => {
         }));
       }
       if (change.noTick && change.noTick.has(next.id)) return;
+      // Money back from a bill does not pay it.
+      if (!(num(next.amount) > 0)) return;
       const billId = (change.bills || {})[next.id] || (next.categoryType === "bill" ? next.categoryId : null);
       if (!billId || (billId !== "tithe" && !(s.bills || []).some(b => b && b.id === billId))) return;
       if (change.learn && merchantOf(next) && billMap[merchantOf(next)] !== billId) {
@@ -4076,7 +4171,7 @@ const BudgetEngine = (() => {
     num,
     totalIncome, receivedIncome, tithePercent, titheEnabled, tithe, titheOnReceived, titheBillView,
     titheLandings, titheLandingRecord, tithePaidIn,
-    INCOME_FREQUENCIES, incomeFrequency, incomeMonthlyAmount, incomeByDate, incomeLandings,
+    INCOME_FREQUENCIES, incomeFrequency, incomeMonthlyAmount, expectedIncome, titheExpected, usesDate, incomeByDate, incomeLandings,
     landingsForMonth, incomeLandingKey, landingForKey,
     billsSubtotal, totalBills, totalDebtMins, debtMinThisMonth, monthAmountPatch,
     billsPaidWithoutTxns, paycheckLogged,
@@ -4823,6 +4918,7 @@ const ImportEngine = (() => {
       /(\d{1,2}\/\d{1,2}\/\d{4})/,
       /(\d{1,2}\/\d{1,2}\/\d{2})/,
       /(\d{1,2}-\d{1,2}-\d{4})/,
+      /(?:^|[^\d.])(\d{1,2}\.\d{1,2}\.\d{4})(?!\d)/,
       /(\d{1,2}\/\d{1,2})(?!\d)/,
       new RegExp("\\b" + MONTH + "\\.?\\s+(\\d{1,2})(?!\\d)(?:,?\\s+(\\d{4}))?", "i"),
       new RegExp("(\\d{1,2})\\s+" + MONTH + "\\.?\\s+(\\d{4})", "i")
@@ -4830,9 +4926,10 @@ const ImportEngine = (() => {
     for (const p of patterns) {
       const m = line.match(p);
       if (!m) continue;
-      const raw = m[0];
+      const dots = m[1] && m[1].indexOf(".") > 0;
+      const raw = dots ? m[1] : m[0];
       const iso = parseDate(raw, refYear, today);
-      if (iso) return { iso, raw, index: m.index };
+      if (iso) return { iso, raw, index: m.index + (dots ? m[0].indexOf(raw) : 0) };
     }
     return null;
   }
@@ -4897,9 +4994,20 @@ const ImportEngine = (() => {
     return results;
   }
 
+  /* "12,50" and "1.234,56" turned into "12.50" and "1234.56". Text is written
+     one way or the other, so a single figure with a point before its cents
+     means the commas in it are something else. */
+  function pointDecimals(text) {
+    const t = String(text == null ? "" : text);
+    const comma = /(^|[^\d.,\/])(\d{1,3}(?:[.\u00a0\u202f ]\d{3})+|\d+),(\d{2})(?![\d,]|\.\d)/gm;
+    if (!comma.test(t) || /(^|[^\d.,])(\d{1,3}(,\d{3})+|\d+)\.\d{2}(?![\d.])/m.test(t)) return t;
+    comma.lastIndex = 0;
+    const afterMonth = new RegExp(MONTH + "\\.?\\s$", "i");
+    return t.replace(comma, (all, before, whole, part, at) => afterMonth.test(t.slice(0, at) + before) ? all : before + whole.replace(/[^\d]/g, "") + "." + part);
+  }
   // The three fields worth having off a receipt: what was paid, when, and where.
   function parseReceiptText(raw) {
-    const lines = String(raw == null ? "" : raw).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const lines = pointDecimals(raw).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     // Receipts put the name at the top. Take the first line carrying real words
     // rather than a phone number or an address of digits.
     const merchant = lines.find(l => (l.match(/[A-Za-z]/g) || []).length >= 3) || "";
@@ -5019,7 +5127,7 @@ const ImportEngine = (() => {
     // Screenshots are joined with a form feed, so each line knows which one it
     // came from. That is what tells an overlap from two real purchases.
     const lines = [];
-    String(text || "").split("\f").forEach((page, part) => page.split(/\r?\n/).forEach(raw => {
+    pointDecimals(text).split("\f").forEach((page, part) => page.split(/\r?\n/).forEach(raw => {
       const line = raw.replace(/\s+/g, " ").trim();
       if (line && /\d/.test(line)) lines.push({ line, part });
     }));
@@ -5430,13 +5538,21 @@ const ImportEngine = (() => {
     return s.trim();
   }
 
+  // Does a line of money coming in say it is a refund? Tax refunds are income,
+  // and a returned payment is a payment that failed.
+  function saysRefund(description) {
+    const t = String(description || "");
+    return /\b(refund(ed)?|returns?|returned|reversal|reversed|chargeback|merchandise credit|credit voucher)\b/i.test(t) &&
+      !/\b(tax|irs|treasury|payments?|pymt|check|cheque|nsf|ach|deposit)\b/i.test(t);
+  }
+
   // Tier 1: same date + same amount + same normalized description (against .note).
   function isExactDupe(cand, existing) {
     const nd = normalizeDescForCompare(cand.description);
-    const amt = Math.round(Math.abs(Number(cand.amount) || 0) * 100);
+    const amt = Math.round((Number(cand.amount) || 0) * 100);
     for (const t of existing) {
       if (t.date !== cand.date) continue;
-      if (Math.round(Math.abs(Number(t.amount) || 0) * 100) !== amt) continue;
+      if (Math.round((Number(t.amount) || 0) * 100) !== amt) continue;
       if (normalizeDescForCompare(t.note || "") === nd) return true;
     }
     return false;
@@ -5535,12 +5651,12 @@ const ImportEngine = (() => {
     return out;
   }
   function findFuzzyMatch(cand, existing) {
-    const amt = Math.round(Math.abs(Number(cand.amount) || 0) * 100);
+    const amt = Math.round((Number(cand.amount) || 0) * 100);
     const cDate = new Date(cand.date + "T00:00:00");
     if (isNaN(cDate)) return null;
     for (const t of existing) {
       if ((t.source || "manual") !== "manual") continue;
-      if (Math.round(Math.abs(Number(t.amount) || 0) * 100) !== amt) continue;
+      if (Math.round((Number(t.amount) || 0) * 100) !== amt) continue;
       const tDate = new Date(String(t.date || "") + "T00:00:00");
       if (isNaN(tDate)) continue;
       const days = Math.abs((cDate - tDate) / 86400000);
@@ -5686,7 +5802,7 @@ const ImportEngine = (() => {
   }
 
   return {
-    parseDate, isDayFirst, purchasesNegative, depositColumn, parseReceiptText, findDate, findAmounts,
+    parseDate, isDayFirst, purchasesNegative, saysRefund, depositColumn, parseReceiptText, findDate, findAmounts,
     csvParse, parseAmountCell, textParse, closingBalanceOf, balanceChainScore,
     computePasteFingerprint, computeCsvFingerprint,
     normalizeMerchantKey, normalizeDescForCompare, cleanDescription,
@@ -5736,7 +5852,8 @@ const UI = (() => {
     bankId: null,
     // Only set when a scanned receipt supplied a date. Null means "today", the
     // behaviour every manually typed purchase has always had.
-    date: null
+    date: null,
+    refund: false
   };
 
   // Receipt scan flow. Local UI state; nothing here is written to Firestore.
@@ -7040,7 +7157,7 @@ const UI = (() => {
     const budgeted = BudgetEngine.totalBudgeted(s);
     const credit = BudgetEngine.totalUnpaidCredit(s);
     const received = BudgetEngine.receivedIncome(s);
-    const expectedIncome = BudgetEngine.totalIncome(s);
+    const expectedIncome = BudgetEngine.expectedIncome(s);
     const titheExpected = BudgetEngine.titheDue(s);
     const titheReceived = BudgetEngine.titheOnReceived(s);
     const heroDanger = safe < 0 ? "danger" : "";
@@ -7100,7 +7217,7 @@ const UI = (() => {
     // Savings get their own line rather than sharing the bills one. An unfunded
     // pot isn't late in the way an unpaid bill is, so it reads as progress,
     // how many are set aside and what's still to go, in green rather than red.
-    const savingsAll = progress.bills.filter(r => r.savings);
+    const savingsAll = progress.bills.filter(r => r.savings && r.occs.length);
     const savingsDone = savingsAll.filter(r => r.cleared);
     const savingsLeft = savingsAll.reduce((a, r) => a + r.left, 0);
     const savingsHtml = savingsAll.length ? `
@@ -7322,7 +7439,7 @@ const UI = (() => {
   function logBodyHtml(s) {
     const isCouple = s.settings && s.settings.mode === "couple";
     const received = BudgetEngine.receivedIncome(s);
-    const expectedIncome = BudgetEngine.totalIncome(s);
+    const expectedIncome = BudgetEngine.expectedIncome(s);
 
     // Spending categories only. Bills are tracked on the BILLS tab and debt
     // payments on the DEBTS screen, so neither belongs in the manual purchase
@@ -7505,6 +7622,7 @@ const UI = (() => {
                 <div class="inc-amt">${
                   multi
                     ? `<button class="link" style="padding:0;min-height:auto;text-decoration:none;border-bottom:1px solid rgba(26,58,140,0.4);font-size:15px;font-weight:400;letter-spacing:inherit;" data-action="edit-item" data-kind="income" data-id="${Util.esc(i.id)}" aria-expanded="${editStates["income_" + i.id] ? "true" : "false"}" data-learn="WHAT THIS SOURCE BRINGS IN THIS MONTH, ADDED UP ACROSS ITS PAY DAYS. TAP IT TO EDIT THE SOURCE — ITS NAME, HOW OFTEN IT PAYS, AND WHAT A NORMAL PAY DAY BRINGS. TO CHANGE ONE PARTICULAR PAY DAY, OPEN THE ROW AND EDIT THAT DATE INSTEAD.">${Util.esc(Util.fmtExact(landings.reduce((a, l) => a + l.amount, 0)))}</button>`
+                    : !landings.length ? Util.esc(Util.fmtMoney(expected, 2))
                     : (incExpEdit && incExpEdit.id === i.id)
                       ? `<input class="wiz-amt" id="inc-exp-input" data-action="inc-exp-input" data-id="${Util.esc(i.id)}" inputmode="decimal" value="${Util.esc(incExpEdit.value)}" aria-label="EXPECTED AMOUNT">`
                       : `<button class="link" style="padding:0;min-height:auto;text-decoration:none;border-bottom:1px solid rgba(26,58,140,0.4);font-size:15px;font-weight:400;letter-spacing:inherit;" data-action="inc-exp-edit" data-id="${Util.esc(i.id)}" data-learn="TAP TO CHANGE WHAT YOU EXPECT FROM THIS SOURCE. IT SAVES WHEN YOU PRESS ENTER OR TAP AWAY. IT ONLY MOVES THE EXPECTED FIGURE; IF THIS SOURCE IS ALREADY MARKED CLEARED, THE AMOUNT YOU ACTUALLY RECEIVED IS LEFT ALONE.">${Util.esc(Util.fmtExact(expected))}</button>`
@@ -7583,6 +7701,7 @@ const UI = (() => {
             <div>
               <div class="sub-label">AMOUNT</div>
               <input class="underline big num-input" id="log-amount" inputmode="decimal" placeholder="$0.00" value="${Util.esc(logForm.amount)}" data-learn="ENTER THE PURCHASE AMOUNT IN DOLLARS. DECIMALS OPTIONAL.">
+              <button class="link" style="margin-top:8px;" data-action="log-refund" aria-pressed="${logForm.refund ? "true" : "false"}" data-learn="MONEY BACK ON SOMETHING YOU BOUGHT. IT COMES OFF WHAT YOU SPENT IN THE CATEGORY YOU PICK. A DEBIT REFUND GOES BACK IN YOUR BALANCE; A CREDIT ONE COMES OFF THE CARD.">${logForm.refund ? "× REFUND · THIS IS MONEY BACK TO YOU" : "→ THIS IS A REFUND"}</button>
             </div>
             ${personChips}
             ${bankChipsHtml}
@@ -7677,12 +7796,12 @@ const UI = (() => {
     const second = item.frequency === "semimonthly" ? (Number(item.secondDay) || (day <= 16 ? day + 15 : day - 15)) : 0;
     return (dayWord || "DAY") + " " + day + (second ? " AND " + second : "");
   }
-  // Weekly and fortnightly items saved before real dates existed are still
-  // counted from a day of the month, which is a guess. This asks for the date.
+  // Items saved before real dates existed have no date to be counted from. This
+  // asks for it.
   function nextDateLinkHtml(kind, item) {
     if (!BudgetEngine.needsNextDate(item) || editStates[kind + "_" + item.id]) return "";
     return `
-      <button class="link text-danger" style="font-size:11px;letter-spacing:0.14em;" data-action="edit-item" data-kind="${kind}" data-id="${Util.esc(item.id)}" data-learn="THIS ONE LANDS EVERY WEEK OR EVERY TWO WEEKS, AND CLEAR DOESN'T KNOW WHICH ONES. ENTER THE NEXT DATE ONCE AND EVERY DATE AFTER IT IS COUNTED FROM THAT.">SET THE NEXT DATE →</button>`;
+      <button class="link text-danger" style="font-size:11px;letter-spacing:0.14em;" data-action="edit-item" data-kind="${kind}" data-id="${Util.esc(item.id)}" data-learn="CLEAR KNOWS HOW OFTEN THIS ONE LANDS BUT NOT WHEN. ENTER THE NEXT DATE ONCE AND EVERY DATE AFTER IT IS COUNTED FROM THAT.">SET THE NEXT DATE →</button>`;
   }
   async function commitIncomeExpected(s) {
     if (!incExpEdit) return;
@@ -7708,6 +7827,9 @@ const UI = (() => {
     ensureScrollHintObserver("txn", '[data-scroll-key="txn-scroll"]');
     const amt = root.querySelector("#log-amount");
     if (amt) amt.addEventListener("input", e => { logForm.amount = e.target.value; });
+    root.querySelectorAll("[data-action=log-refund]").forEach(el => {
+      el.addEventListener("click", () => { logForm.refund = !logForm.refund; render(); });
+    });
     const note = root.querySelector("#log-note");
     if (note) note.addEventListener("input", e => { logForm.note = e.target.value; });
 
@@ -8142,6 +8264,7 @@ const UI = (() => {
     // the day it was swiped, so say why the bank's balance and this list
     // disagree rather than leaving it looking like a mistake.
     if (t.pending) tag = tag + " · PENDING";
+    if (Number(t.amount) < 0) tag = tag + " · REFUND";
     const edit = txnEdits[t.id];
     const expanded = !!edit;
     const err = formErrors["txn_" + t.id];
@@ -8163,7 +8286,7 @@ const UI = (() => {
           <span class="txn-tag ${needsCat ? 'needs' : ''}" data-learn="${Util.esc(needsCat ? "THIS IMPORTED TRANSACTION HAS NO CATEGORY YET. TAP THE ROW TO PICK ONE; DASHBOARD BARS AND SAFE TO SPEND WILL UPDATE ONCE ASSIGNED." : (t.paymentType === "credit" ? "PAID WITH CREDIT. IF A CARD IS LINKED THE CARD LABEL SHOWS HERE INSTEAD OF 'CREDIT'." : "PAID WITH PAID FROM CHECKING. IN COUPLE MODE THIS TAG SHOWS WHO PAID."))}">${Util.esc(tag)}</span>
         </div>
         <div class="txn-cat ${staged ? 'staged' : ''}">${Util.esc(staged ? stagedCatLabel : catLabel)}</div>
-        <div class="txn-amt">-${Util.esc(Util.fmtMoney(Number(t.amount)||0, 2))}</div>
+        <div class="txn-amt">${Number(t.amount) < 0 ? "+" : "-"}${Util.esc(Util.fmtMoney(Math.abs(Number(t.amount)||0), 2))}</div>
       </div>`;
     if (!expanded) return row;
     return row + renderTxnEditor(s, t, edit, err);
@@ -8255,6 +8378,7 @@ const UI = (() => {
       <div class="inline-form">
         <div class="sub-label">EDIT TRANSACTION</div>
         <div class="field"><label>AMOUNT</label><input data-action="txn-edit-field" data-txn="${Util.esc(t.id)}" data-field="amount" value="${Util.esc(f.amount)}" inputmode="decimal"></div>
+        ${isDebtTxn ? "" : `<button class="link" data-action="txn-edit-refund" data-txn="${Util.esc(t.id)}" aria-pressed="${f.refund ? "true" : "false"}" data-learn="MONEY BACK ON SOMETHING YOU BOUGHT, RATHER THAN MONEY SPENT.">${f.refund ? "× REFUND · THIS IS MONEY BACK TO YOU" : "→ THIS IS A REFUND"}</button>`}
         ${categoryFieldHtml}
         ${payFieldHtml}
         ${cardChipsHtml}
@@ -8276,7 +8400,8 @@ const UI = (() => {
     if (!t) return;
     txnEdits[id] = {
       form: {
-        amount: String(Number(t.amount) || 0),
+        amount: String(Math.abs(Number(t.amount) || 0)),
+        refund: Number(t.amount) < 0,
         categoryId: t.categoryId || null,
         categoryType: t.categoryType || null,
         paymentType: t.paymentType || "cash",
@@ -8341,6 +8466,14 @@ const UI = (() => {
         render();
       });
     });
+    root.querySelectorAll("[data-action=txn-edit-refund]").forEach(el => {
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const ed = txnEdits[el.dataset.txn]; if (!ed) return;
+        ed.form.refund = !ed.form.refund;
+        render();
+      });
+    });
     root.querySelectorAll("[data-action=txn-edit-person]").forEach(el => {
       el.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -8401,7 +8534,7 @@ const UI = (() => {
     const paymentType = isDebtTxn ? "cash" : ed.form.paymentType;
     const change = {
       id,
-      amount: Math.round(amount * 100) / 100,
+      amount: Math.round(amount * 100) / 100 * (ed.form.refund && !isDebtTxn ? -1 : 1),
       categoryId: edCategoryId,
       categoryType: edCategoryType,
       paymentType: paymentType,
@@ -8730,9 +8863,9 @@ const UI = (() => {
     if (!ImportEngine.isExactDupe(cand, txns)) return null;
     // isExactDupe only reports that one exists; find it so it can be shown.
     const nd = ImportEngine.normalizeDescForCompare(cand.description);
-    const amt = Math.round(Math.abs(Number(cand.amount) || 0) * 100);
+    const amt = Math.round((Number(cand.amount) || 0) * 100);
     const hit = (txns || []).find(t => t.date === cand.date
-      && Math.round(Math.abs(Number(t.amount) || 0) * 100) === amt
+      && Math.round((Number(t.amount) || 0) * 100) === amt
       && ImportEngine.normalizeDescForCompare(t.note || "") === nd);
     return hit ? { txn: hit, tier: "exact" } : null;
   }
@@ -8745,16 +8878,17 @@ const UI = (() => {
     if (parsed.amount == null) {
       receiptScan.error = "COULDN'T FIND A TOTAL. CHECK THE TEXT, OR TYPE THE AMOUNT IN YOURSELF AFTER TAPPING USE THESE DETAILS.";
     } else {
-      receiptScan.error = parsed.refund ? "THIS LOOKS LIKE A REFUND. ONLY LOG IT IF YOU SPENT THE MONEY." : "";
+      receiptScan.error = parsed.refund ? "THIS LOOKS LIKE A REFUND, SO IT WILL BE LOGGED AS MONEY BACK TO YOU." : "";
     }
     receiptScan.parsed = {
       amount: parsed.amount == null ? "" : String(parsed.amount.toFixed(2)),
       date: parsed.date || Util.todayISO(),
       merchant: parsed.merchant || "",
-      dateFound: !!parsed.date
+      dateFound: !!parsed.date,
+      refund: !!parsed.refund
     };
     receiptScan.match = findReceiptMatch(
-      { date: receiptScan.parsed.date, amount: parsed.amount || 0, description: parsed.merchant || "" },
+      { date: receiptScan.parsed.date, amount: (parsed.amount || 0) * (parsed.refund ? -1 : 1), description: parsed.merchant || "" },
       s.transactions || []
     );
     receiptScan.matchDismissed = false;
@@ -8803,6 +8937,7 @@ const UI = (() => {
     if (!isFinite(amt) || amt <= 0) { receiptScan.error = "ENTER A VALID AMOUNT"; render(); return; }
     logForm.amount = String(amt);
     logForm.note = String(p.merchant || "").toUpperCase().slice(0, 60);
+    logForm.refund = !!p.refund;
     logForm.date = /^\d{4}-\d{2}-\d{2}$/.test(p.date) ? p.date : null;
     receiptScan = null;
     render();
@@ -8847,7 +8982,7 @@ const UI = (() => {
       // A scanned receipt carries the date printed on it; anything typed by hand
       // is today, as it always was.
       date: logForm.date || Util.todayISO(),
-      amount: Math.round(amount * 100) / 100,
+      amount: Math.round(amount * 100) / 100 * (logForm.refund ? -1 : 1),
       categoryId: categoryId,
       categoryType: categoryType,
       note: (logForm.note || "").toUpperCase().slice(0, 60),
@@ -8870,6 +9005,7 @@ const UI = (() => {
       logForm.note = "";
       // A receipt's date belongs to that receipt only; never carry it forward.
       logForm.date = null;
+      logForm.refund = false;
       // keep last-used category and payment for convenience
       render();
     } catch (err) {
@@ -8912,7 +9048,7 @@ const UI = (() => {
       const roll = BudgetEngine.rolloverAmount(s, c.id);
       const budget = BudgetEngine.num(c.budgeted) + roll;
       const remaining = budget - spent;
-      const pct = budget > 0 ? Math.min(100, (spent / budget) * 100) : 0;
+      const pct = budget > 0 ? Math.max(0, Math.min(100, (spent / budget) * 100)) : 0;
       // Pace-aware, not just absolute. Over budget is always red. Otherwise a
       // category only warns when it's meaningfully ahead of where the calendar
       // is — 80% spent on the 5th is a problem, on the 28th it isn't.
@@ -9196,7 +9332,7 @@ const UI = (() => {
 
       // One landing of a weekly or fortnightly bill prints the day it lands,
       // which is not the day of the month the record happens to hold.
-      const due = occs.length && BudgetEngine.countsInDays(freq) ? first.day : Number(b.dueDateOfMonth) || 0;
+      const due = occs.length && BudgetEngine.usesDate(freq) ? first.day : Number(b.dueDateOfMonth) || 0;
       const overdue = !first.paid && sameMonth && due > 0 && due < todayDay;
       return `
         <div class="inc-row">
@@ -9206,9 +9342,11 @@ const UI = (() => {
                   amount in the next column, and printing it twice on one row
                   was half of what made these rows feel crowded. */""}
             ${multi ? `<div class="meta">${Util.esc(freq.label)} · ${occs.length} THIS MONTH</div>` : noteFor(first)}
+            ${freq.everyMonths ? `<div class="meta">${Util.esc(freq.label)} · ${Util.esc(whenLabel(b, "DUE"))}</div>` : ""}
           </div>
           ${multi
             ? `<div class="inc-amt"><button class="link" style="padding:0;min-height:auto;text-decoration:none;border-bottom:1px solid rgba(26,58,140,0.4);font-size:15px;font-weight:400;letter-spacing:inherit;" data-action="edit-item" data-kind="${isSavings ? "savings" : "bill"}" data-id="${Util.esc(b.id)}" aria-expanded="${editStates[(isSavings ? "savings" : "bill") + "_" + b.id] ? "true" : "false"}" data-learn="WHAT THIS ONE COMES TO THIS MONTH, ADDED UP ACROSS ITS DATES. TAP IT TO EDIT THE BILL — ITS NAME, HOW OFTEN IT LANDS, AND WHAT IT USUALLY COSTS. TO CHANGE ONE PARTICULAR DATE, OPEN THE ROW AND EDIT THAT DATE INSTEAD.">${Util.esc(Util.fmtExact(occs.reduce((a,o)=>a+o.amount,0)))}</button></div>`
+            : !occs.length ? `<div class="inc-amt" style="opacity:0.6;">${Util.esc(Util.fmtExact(first.amount))}</div>`
             : amountCell(first, isSavings, overdue, due)}
           ${multi
             ? `<button class="inc-chev ${open ? "open" : ""}${doneCount === occs.length ? " all-clear" : ""}" data-action="bill-expand" data-id="${Util.esc(b.id)}" aria-expanded="${open ? "true" : "false"}" aria-label="${doneCount} OF ${occs.length} ${verb} · ${open ? "COLLAPSE" : "EXPAND"}" data-learn="THIS ONE LANDS MORE THAN ONCE A MONTH, SO A SINGLE CHECKBOX COULDN'T SAY WHICH ONES HAVE GONE OUT. OPEN IT FOR A ROW PER DATE, EACH WITH ITS OWN AMOUNT AND ITS OWN TICK.">${doneCount}/${occs.length} <span class="arrow">⌄</span></button>`
@@ -9341,7 +9479,7 @@ const UI = (() => {
     const headerPaidCount = progress.cleared + (titheAmt > 0 && titheFullyCleared ? 1 : 0) +
       debtBillItems.filter(c => c.amount > 0 && c.minimum.covered).length;
     // A month with nothing to tithe on has no tithe to clear.
-    const headerItemCount = bills.length + (titheAmt > 0 ? 1 : 0) + debtBillItems.length;
+    const headerItemCount = progress.count + (titheAmt > 0 ? 1 : 0) + debtBillItems.length;
 
     // What closed months left unpaid. Its own block above the month's list: it
     // is not part of this month's total, and it is the first thing to deal with.
@@ -9659,7 +9797,7 @@ const UI = (() => {
     for (const t of (s.transactions || [])) {
       if (!t || t.paymentType === "credit") continue;   // never touched checking
       if (t.categoryType === "debt" || t.tickPay) continue; // debt payments have their own tick
-      if (linked[t.id]) continue;
+      if (linked[t.id] || !(Number(t.amount) > 0)) continue;
       const d = String(t.date || "");
       if (around ? (d < around.from || d > around.to) : (d < graceStart || d > monthEnd)) continue;
       const key = t.merchantKey || ImportEngine.normalizeMerchantKey(t.note || "");
@@ -11079,9 +11217,15 @@ const UI = (() => {
      Nothing else splits this way, because nothing else needs to. A name, a
      cadence and a due day are facts about the thing itself rather than about
      August, so they write the record from wherever they are edited. */
+  // Nothing this month means there is no month's amount to type: the form edits
+  // the usual one instead.
+  function landsIn(kind, item, month) {
+    const s = DataService.get() || {};
+    return (kind === "income" ? BudgetEngine.landingsForMonth(s, item, month) : BudgetEngine.billOccurrences(s, item, month)).length > 0;
+  }
   function renderEditForm(kind, item, scope, monthAmount, month) {
     const monthScoped = scope === "month" &&
-      (kind === "bill" || kind === "savings" || kind === "income");
+      (kind === "bill" || kind === "savings" || kind === "income") && landsIn(kind, item, month);
     const isDebt = kind === "debt";
     const isSpending = kind === "spending";
     const isCard = kind === "card" || kind === "bank";
@@ -11097,7 +11241,7 @@ const UI = (() => {
       : ((kind === "bill" || kind === "savings") ? BudgetEngine.billFrequency(item).perMonth : 1);
     const eachTime = perMonth > 1;
     const freqId = !hasDate ? "" : (kind === "income" ? BudgetEngine.incomeFrequency(item) : BudgetEngine.billFrequency(item)).id;
-    const counted = freqId === "weekly" || freqId === "biweekly";
+    const counted = hasDate && BudgetEngine.usesDate(BudgetEngine.incomeFrequency({ frequency: freqId }));
     const amountLabel = isDebt ? "BALANCE"
       : (isSpending ? "BUDGETED"
         : (eachTime ? "AMOUNT EACH TIME" : "AMOUNT") + (monthScoped ? " · THIS MONTH" : ""));
@@ -11130,7 +11274,7 @@ const UI = (() => {
           <div class="field"><label>HOW OFTEN</label></div>
           <div class="chips" data-learn="${kind === "income"
             ? "HOW OFTEN THIS SOURCE PAYS. THE AMOUNT ABOVE IS WHAT ARRIVES EACH TIME; CLEAR WORKS OUT WHAT THAT COMES TO IN A MONTH."
-            : "HOW OFTEN THIS ONE LANDS. ANYTHING MORE OFTEN THAN MONTHLY GETS A ROW PER DATE ON THE BILLS TAB, EACH WITH ITS OWN AMOUNT AND ITS OWN TICK — WHICH IS WHAT YOU WANT FOR ANYTHING BILLED ON USAGE."}">
+            : "HOW OFTEN THIS ONE LANDS. A QUARTERLY OR YEARLY ONE ONLY COUNTS IN THE MONTH IT FALLS DUE. ANYTHING MORE OFTEN THAN MONTHLY GETS A ROW PER DATE ON THE BILLS TAB, EACH WITH ITS OWN AMOUNT AND ITS OWN TICK — WHICH IS WHAT YOU WANT FOR ANYTHING BILLED ON USAGE."}">
             ${(kind === "income" ? BudgetEngine.INCOME_FREQUENCIES : BudgetEngine.BILL_FREQUENCIES).map(f => `<button type="button" class="chip ${(kind === "income" ? BudgetEngine.incomeFrequency(item) : BudgetEngine.billFrequency(item)).id === f.id ? "active" : ""}" data-action="edit-freq" data-freq="${Util.esc(f.id)}">${Util.esc(f.label)}</button>`).join("")}
           </div>
           <!-- The chips write here rather than into module state, so picking one
@@ -11295,7 +11439,7 @@ const UI = (() => {
     const sts = stsOutlook.windowLow;
     const tightest = stsOutlook.afterLow;
     const received = B.receivedIncome(s);
-    const expected = B.totalIncome(s);
+    const expected = B.expectedIncome(s);
     const budgeted = B.totalBudgeted(s);
     const stsHtml = `
       <div class="pr-block pr-lime" style="padding-top:4px;">
@@ -11316,7 +11460,7 @@ const UI = (() => {
     const allocHtml = `
       <div class="pr-block pr-gray">
         <div class="pr-label">WHERE THE MONEY IS ALLOCATED</div>
-        ${B.titheEnabled(s) ? printRow("TITHE (" + tithePct + "%)", Util.fmtMoney(B.tithe(s), 0)) : ""}
+        ${B.titheEnabled(s) ? printRow("TITHE (" + tithePct + "%)", Util.fmtMoney(B.titheExpected(s), 0)) : ""}
         ${printRow("BILLS & FIXED", Util.fmtMoney(B.billsSubtotal(s), 0))}
         ${printRow("DEBT MINIMUMS", Util.fmtMoney(B.totalDebtMins(s), 0))}
         ${printRow("SPENDING BUDGETED", Util.fmtMoney(B.spendingBudgetedTotal(s), 0))}
@@ -11384,7 +11528,7 @@ const UI = (() => {
       const roll = B.rolloverAmount(s, c.id);
       const budget = B.num(c.budgeted) + roll;
       const remaining = budget - spent;
-      const pct = budget > 0 ? Math.min(100, (spent / budget) * 100) : 0;
+      const pct = budget > 0 ? Math.max(0, Math.min(100, (spent / budget) * 100)) : 0;
       const spentFrac = budget > 0 ? spent / budget : 0;
       const barClass = spentFrac >= 1
         ? "danger"
@@ -11427,7 +11571,7 @@ const UI = (() => {
       <div class="pr-block pr-lavender">
         <div class="pr-label">BILLS</div>
         <div class="pr-mid">
-          ${paidCount} OF ${bills.length} PAID &middot; ${Util.esc(Util.fmtExact(billsRemaining))} REMAINING THIS MONTH
+          ${paidCount} OF ${progress.count} PAID &middot; ${Util.esc(Util.fmtExact(billsRemaining))} REMAINING THIS MONTH
         </div>
         ${urgentShown.length ? `
           <div class="pr-label" style="margin-top:12px;">DUE NOW OR WITHIN 7 DAYS</div>
@@ -11867,7 +12011,7 @@ const UI = (() => {
     L.push("Number of income sources: " + income.length);
     income.forEach((i, idx) => {
       const due = Number(i.dueDateOfMonth) || 0;
-      L.push("Income source " + (idx + 1) + ": " + anonMoney(i.amount) + (due ? " (due day " + due + ")" : ""));
+      L.push("Income source " + (idx + 1) + ": " + anonMoney(i.amount) + (due ? " (due day " + due + ")" : "") + (B.incomeFrequency(i).everyMonths ? " [" + i.frequency + "]" : ""));
     });
     L.push("Income actually logged as received, month by month:");
     months.forEach(m => {
@@ -11897,12 +12041,12 @@ const UI = (() => {
       const due = Number(b.dueDateOfMonth) || 0;
       const kind = b.category === "savings" ? "savings" : "bill";
       const row = progressById[b.id];
-      const state = row.cleared ? "paid" : row.done ? row.done + " of " + row.occs.length + " paid" : "unpaid";
+      const state = !row.occs.length ? "not due this month" : row.cleared ? "paid" : row.done ? row.done + " of " + row.occs.length + " paid" : "unpaid";
       const label = anonBillLabel(b.label, idx + 1);
       billAnonById[b.id] = label;
       L.push(label + ": " + anonMoney(b.amount)
         + (due ? " (due day " + due + ")" : "")
-        + " [" + kind + ", " + state + "]");
+        + " [" + (B.billFrequency(b).everyMonths ? b.frequency + " " : "") + kind + ", " + state + "]");
     });
     L.push("How much of each month's bills got marked paid:");
     L.push("(the bills counted are the ones in the budget today, priced at that month's amount;");
@@ -12497,7 +12641,7 @@ const UI = (() => {
       Object.keys(addForms).forEach(k => addForms[k] = null);
       Object.keys(formErrors).forEach(k => delete formErrors[k]);
       logForm.amount = ""; logForm.categoryId = null; logForm.categoryType = null;
-      logForm.paymentType = "cash"; logForm.cardId = null; logForm.note = "";
+      logForm.paymentType = "cash"; logForm.cardId = null; logForm.note = ""; logForm.refund = false;
       whatIf = { amount: "", freq: "monthly", surplus: false };
       resetConfirmOpen = false;
       await DataService.set(fresh);
@@ -12527,8 +12671,8 @@ const UI = (() => {
         const hidden = form.querySelector('[data-edit-field="frequency"]');
         if (hidden) hidden.value = el.dataset.freq;
         const show = {
-          day: el.dataset.freq !== "weekly" && el.dataset.freq !== "biweekly",
-          date: el.dataset.freq === "weekly" || el.dataset.freq === "biweekly",
+          day: !BudgetEngine.usesDate(BudgetEngine.incomeFrequency({ frequency: el.dataset.freq })),
+          date: BudgetEngine.usesDate(BudgetEngine.incomeFrequency({ frequency: el.dataset.freq })),
           second: el.dataset.freq === "semimonthly"
         };
         form.querySelectorAll("[data-when]").forEach(f => { f.style.display = show[f.dataset.when] ? "" : "none"; });
@@ -12561,13 +12705,13 @@ const UI = (() => {
       const second = parseInt(values.secondDay, 10);
       delete next.secondDay;
       if (after.id === "semimonthly" && second >= 1 && second <= 31) next.secondDay = second;
-      if (!BudgetEngine.countsInDays(after)) {
+      if (!BudgetEngine.usesDate(after)) {
         ["nextDate", "nextDateSetOn", "priorDate"].forEach(k => { delete next[k]; });
         return next;
       }
-      return BudgetEngine.withNextDate(next, values.nextDate, BudgetEngine.countsInDays(before));
+      return BudgetEngine.withNextDate(next, values.nextDate, BudgetEngine.usesDate(before));
     };
-    if ((values.frequency === "weekly" || values.frequency === "biweekly") && !BudgetEngine.isRealDate(values.nextDate)) {
+    if (values.frequency && BudgetEngine.usesDate(BudgetEngine.incomeFrequency(values)) && !BudgetEngine.isRealDate(values.nextDate)) {
       alert("ENTER THE NEXT DATE THIS LANDS ON");
       return;
     }
@@ -13152,13 +13296,17 @@ const UI = (() => {
     }
     const mmap = s.merchantMap || {};
     const rows = [];
+    // Shops this import, or an earlier one, has you buying from.
+    const boughtFrom = new Set();
     const repeats = ImportEngine.repeatedRows(items, importFlow.kind);
     // With negativeIsPurchase: negative = purchase, positive = deposit.
     // Without: positive = purchase, negative = deposit/refund.
     const depositOf = it => ((Number(it.amount) || 0) < 0) !== !!profile.negativeIsPurchase;
+    const keyOf = it => ImportEngine.normalizeMerchantKey(ImportEngine.cleanDescription(it.description));
+    items.forEach(it => { if (!depositOf(it)) boughtFrom.add(keyOf(it)); });
     // Decided for the whole import at once; see ImportEngine.matchStored.
-    const stored = ImportEngine.matchStored(items.map((it, i) => repeats[i] || depositOf(it) ? null : {
-      date: it.date, amount: Math.abs(Number(it.amount) || 0), description: ImportEngine.cleanDescription(it.description)
+    const stored = ImportEngine.matchStored(items.map((it, i) => repeats[i] ? null : {
+      date: it.date, amount: Math.abs(Number(it.amount) || 0) * (depositOf(it) ? -1 : 1), description: ImportEngine.cleanDescription(it.description)
     }), s.transactions || []);
     for (const [at, it] of items.entries()) {
       const signed = Number(it.amount) || 0;
@@ -13183,8 +13331,12 @@ const UI = (() => {
       }
       // Deposits never become transactions. If one matches an expected income
       // source, flag it so commit can clear that source instead.
-      let incomeMatch = null;
-      if (isDeposit && !skipped) {
+      // A refund is the exception: money back on something bought.
+      let incomeMatch = null, refund = false;
+      const income = (s.incomeMap || {})[merchantKey];
+      if (isDeposit && !skipped && !stored[at] && ImportEngine.saysRefund(it.description) && !(income && income !== "__none__")) {
+        refund = true;
+      } else if (isDeposit && !skipped && !stored[at]) {
         skipped = true;
         skipReason = "DEPOSIT; SKIPPED";
         // A previously confirmed answer wins: never ask the same question twice.
@@ -13206,6 +13358,9 @@ const UI = (() => {
               incomeMatch = { incomeId: m.item.id, label: lbl, tier: "fuzzy", answer: null };
             }
           }
+        }
+        if (!incomeMatch && merchantKey && (mappedCat || boughtFrom.has(merchantKey))) {
+          skipReason = "MONEY BACK FROM SOMEWHERE YOU SHOP; SKIPPED UNLESS IT'S A REFUND";
         }
       }
       if (!skipped && stored[at]) {
@@ -13267,6 +13422,7 @@ const UI = (() => {
         cardId: null,
         person: (s.settings && s.settings.mode === "couple") ? "JOINT" : ((s.settings && s.settings.names && s.settings.names[0]) || "ME").toUpperCase(),
         isDeposit,
+        refund,
         skipped,
         skipReason
       });
@@ -13438,7 +13594,8 @@ const UI = (() => {
       const txn = {
         id: r.id,
         date: r.date,
-        amount: Math.round(r.amount * 100) / 100,
+        // The only money in that is written here is money back.
+        amount: Math.round(r.amount * 100) / 100 * (r.isDeposit ? -1 : 1),
         categoryId: r.categoryId || "",
         categoryType: r.categoryType || "spending",
         note: (r.description || "").toUpperCase().slice(0, 60),
@@ -13485,7 +13642,8 @@ const UI = (() => {
           if (!p.date || !t.date || p.date > t.date) return false;
           if (Util.daysSince(p.date) - Util.daysSince(t.date) > 14) return false;
           const a = Number(p.amount) || 0, b = Number(t.amount) || 0;
-          const near = Math.abs(a - b) <= Math.max(3, a * 0.1);
+          if ((a < 0) !== (b < 0)) return false;
+          const near = Math.abs(a - b) <= Math.max(3, Math.abs(a) * 0.1);
           if (!near) return false;
           const pk = p.merchantKey || ImportEngine.normalizeMerchantKey(p.note || "");
           const tk = t.merchantKey || ImportEngine.normalizeMerchantKey(t.note || "");
@@ -13504,7 +13662,7 @@ const UI = (() => {
     const existingLog = s.incomeLog || [];
     for (const r of flow.reviewRows) {
       const m = r.incomeMatch;
-      if (!m) continue;
+      if (!m || !r.skipped) continue;
       if (!(m.tier === "exact" || m.answer === "yes")) continue;
       // One clear per pay day, counting both what's already stored and what
       // this same import is about to write. The pay day decides the month: a
@@ -13538,6 +13696,7 @@ const UI = (() => {
     const billMapUpdates = {};
     for (const r of flow.reviewRows) {
       if (!r.merchantKey) continue;
+      if (r.isDeposit && !r.skipped) continue;
       if (r.incomeRejected) incomeMapUpdates[r.merchantKey] = "__none__";
       else if (r.incomeMatch && (r.incomeMatch.tier === "exact" || r.incomeMatch.answer === "yes")) {
         incomeMapUpdates[r.merchantKey] = r.incomeMatch.incomeId;
@@ -13723,7 +13882,7 @@ const UI = (() => {
       let next = { ...item, frequency: p.frequency };
       if (p.secondDay) next.secondDay = p.secondDay;
       if (p.nextDate) next = BudgetEngine.withNextDate(next, BudgetEngine.nextDateFor(p, Util.todayISO()),
-        existing && BudgetEngine.countsInDays(kind === "income" ? BudgetEngine.incomeFrequency(item) : BudgetEngine.billFrequency(item)));
+        existing && BudgetEngine.usesDate(kind === "income" ? BudgetEngine.incomeFrequency(item) : BudgetEngine.billFrequency(item)));
       return next;
     };
     const update = (kind, list, hit, p, amt, day) => {
@@ -14104,7 +14263,7 @@ const UI = (() => {
         ? `<div class="overlay-sub text-success" style="opacity:0.85;" data-learn="EVERY ROW'S RUNNING BALANCE MATCHES THE ONE BELOW IT PLUS ITS OWN AMOUNT. THAT MEANS THE AMOUNTS WERE READ CORRECTLY — IT IS ARITHMETIC, NOT A GUESS.">✓ BALANCES CHECK OUT ACROSS EVERY ROW</div>`
         : `<div class="overlay-sub text-danger" style="opacity:0.9;" data-learn="THE RUNNING BALANCES DON'T ALL ADD UP, WHICH USUALLY MEANS AN AMOUNT WAS MISREAD OR A ROW IS MISSING. CHECK THE AMOUNTS BELOW AGAINST YOUR BANK BEFORE IMPORTING.">× SOME BALANCES DON'T ADD UP · CHECK THE AMOUNTS BELOW</div>`
     ) : "";
-    const signHtml = importFlow.matchedProfile && allRows.filter(r => r.isDeposit).length * 2 > allRows.length ? `
+    const signHtml = importFlow.matchedProfile && allRows.filter(r => r.isDeposit && !r.refund).length * 2 > allRows.length ? `
       <div class="text-danger meta" style="margin-top:8px;">MOST OF THESE READ AS MONEY COMING IN.</div>
       <button class="link" data-action="import-switch-sign" data-learn="SOME BANKS SHOW PURCHASES AS POSITIVE NUMBERS AND SOME AS NEGATIVE. IF THESE ARE THINGS YOU BOUGHT, SWITCH THEM AND CLEAR WILL REMEMBER IT FOR THIS ACCOUNT.">THEY ARE PURCHASES; SWITCH THEM →</button>` : "";
     const unreadHtml = importFlow.unread ? `
@@ -14182,18 +14341,19 @@ const UI = (() => {
           <button class="toggle ${r.paymentType==='cash'?'active':''}" data-action="review-pay" data-id="${Util.esc(r.id)}" data-v="cash">DEBIT</button>
           <button class="toggle ${r.paymentType==='credit'?'active':''}" data-action="review-pay" data-id="${Util.esc(r.id)}" data-v="credit">CREDIT</button>
           ${r.skipped
-            ? `<button class="unskip-btn" data-action="review-skip" data-id="${Util.esc(r.id)}" data-v="off">→ UN-SKIP</button>`
+            ? `<button class="unskip-btn" data-action="review-skip" data-id="${Util.esc(r.id)}" data-v="off"${r.isDeposit ? ` data-learn="COUNT THIS AS MONEY BACK ON SOMETHING YOU BOUGHT. IT COMES OFF WHAT YOU SPENT IN THE CATEGORY YOU PICK, AND OFF THE CARD IF IT WENT BACK ON ONE."` : ""}>${r.isDeposit ? "→ IT'S A REFUND" : "→ UN-SKIP"}</button>`
             : `<button class="skip-btn" data-action="review-skip" data-id="${Util.esc(r.id)}" data-v="on">× SKIP</button>`}
         </div>
         ${cardChips}
         ${r.skipped && r.skipReason ? `<div class="review-skip-reason">${Util.esc(r.skipReason)}</div>` : ""}
-        ${(r.incomeMatch && r.incomeMatch.tier === "fuzzy" && r.incomeMatch.answer === null) ? `
+        ${r.isDeposit && !r.skipped ? `<div class="review-skip-reason">REFUND · COMES OFF WHAT YOU SPENT</div>` : ""}
+        ${(r.skipped && r.incomeMatch && r.incomeMatch.tier === "fuzzy" && r.incomeMatch.answer === null) ? `
           <div class="txn-confirm" style="flex-basis:100%;">
             <span>IS THIS YOUR EXPECTED INCOME PAYMENT (${Util.esc(r.incomeMatch.label)}) LISTED IN YOUR SETTINGS?</span>
             <button data-action="review-income-answer" data-id="${Util.esc(r.id)}" data-v="no">NO</button>
             <button class="yes" data-action="review-income-answer" data-id="${Util.esc(r.id)}" data-v="yes">YES</button>
           </div>` : ""}
-        ${(r.incomeMatch && r.incomeMatch.answer === "yes") ? `<div class="review-skip-reason">INCOME: ${Util.esc(r.incomeMatch.label)} · WILL BE CLEARED</div>` : ""}
+        ${(r.skipped && r.incomeMatch && r.incomeMatch.answer === "yes") ? `<div class="review-skip-reason">INCOME: ${Util.esc(r.incomeMatch.label)} · WILL BE CLEARED</div>` : ""}
         ${(r.billMatch && r.billMatch.tier === "fuzzy" && r.billMatch.answer === null) ? `
           <div class="txn-confirm" style="flex-basis:100%;">
             <span>IS THIS YOUR BILL (${Util.esc(r.billMatch.label)}) FROM YOUR SETTINGS?</span>
@@ -14903,7 +15063,7 @@ const UI = (() => {
 
         <div style="margin-top:28px;">
           <div class="sub-label">1 · CATEGORIES</div>
-          <div class="meta" style="margin-top:8px;">YOU'VE BEEN PAID ${Util.esc(Util.fmtMoney(BudgetEngine.receivedIncome(s), 0))} OF AN EXPECTED ${Util.esc(Util.fmtMoney(BudgetEngine.totalIncome(s), 0))} THIS MONTH · ${pct}%</div>
+          <div class="meta" style="margin-top:8px;">YOU'VE BEEN PAID ${Util.esc(Util.fmtMoney(BudgetEngine.receivedIncome(s), 0))} OF AN EXPECTED ${Util.esc(Util.fmtMoney(BudgetEngine.expectedIncome(s), 0))} THIS MONTH · ${pct}%</div>
           <!-- Amounts sit here rather than inside the chips: three chips long
                enough to carry a figure each overflow the row on a phone. -->
           <div class="meta" style="margin-top:8px; opacity:0.8;">MY SHARE SETS ASIDE ${Util.esc(Util.fmtExact(shareTotal))} NOW · EVERYTHING SETS ASIDE ${Util.esc(Util.fmtExact(fullTotal))}</div>

@@ -51,7 +51,7 @@ Do not propose bank sync, open-banking APIs, forecasting beyond the existing wal
 
 ## 3. The codebase, as it actually is
 
-Single file. `index.html`, ~16,200 lines. Vanilla JS, embedded CSS. **No build step, no bundler, no framework, no npm.** The tests are plain Node scripts; see section 6. Firebase Firestore via **compat CDN scripts** (v10.12.0) — never modular imports. Hosted on GitHub Pages; also opens over `file://`. Offline persistence on (`enablePersistence({ synchronizeTabs: true })`).
+Single file. `index.html`, ~16,400 lines. Vanilla JS, embedded CSS. **No build step, no bundler, no framework, no npm.** The tests are plain Node scripts; see section 6. Firebase Firestore via **compat CDN scripts** (v10.12.0) — never modular imports. Hosted on GitHub Pages; also opens over `file://`. Offline persistence on (`enablePersistence({ synchronizeTabs: true })`).
 
 Seven top-level modules, in file order:
 
@@ -85,11 +85,11 @@ Tabs: `dashboard · log · bills · debts`, plus Settings. `currentTab` defaults
 settings          { mode, names[], tithePercent, titheEnabled, debtStrategy, exampleFramework,
                     listOrder: { field: [ids] } }           // order of lists whose rows were edited
 income[]          { id, label, amount, dueDateOfMonth, frequency, secondDay,
-                    nextDate, nextDateSetOn, priorDate }     // real dates, weekly/biweekly only
+                    nextDate, nextDateSetOn, priorDate }     // real dates: weekly, biweekly, quarterly, yearly
 bills[]           { id, label, amount, dueDateOfMonth, frequency, category: "bill"|"savings",
                     secondDay, nextDate, nextDateSetOn, priorDate }
 spendingCategories[] { id, label, budgeted, type }
-transactions[]    { id, date, amount, categoryId, categoryType, note, paymentType,
+transactions[]    { id, date, amount /* below zero = refund */, categoryId, categoryType, note, paymentType,
                     cardId, bankId, person, month, source, merchantKey, needsCategory,
                     createdAt, pending, tickPay,
                     debtApplied,               // what a payment took off its debt
@@ -170,7 +170,7 @@ Rules baked into that walk, all deliberate:
 
 ### 4.3 Income landings and slots
 
-An income `amount` is per-arrival, not per-month. `INCOME_FREQUENCIES` converts (`weekly` 52/12, `biweekly` 26/12, `semimonthly` 2, `monthly` 1, `quarterly` 1/3, `yearly` 1/12). `incomeLandings` produces the actual pay dates in a month; `semimonthly` is a fixed pair, not a 15-day step. Quarterly/yearly contribute their averaged monthly share rather than implying a lump sum.
+An income `amount` is per-arrival, not per-month. `INCOME_FREQUENCIES` converts (`weekly` 52/12, `biweekly` 26/12, `semimonthly` 2, `monthly` 1, `quarterly` 1/3, `yearly` 1/12). `incomeLandings` produces the actual pay dates in a month; `semimonthly` is a fixed pair, not a 15-day step. Quarterly and yearly items, income and bills alike, land whole in the months counted from `nextDate` and nowhere else. Without a date, income counts for nothing yet and a bill still falls due every month, so neither guess flatters Safe To Spend. `totalIncome` and `extraForDebt` use the monthly average; `expectedIncome`, `billsSubtotal` and `totalBudgeted` describe the month itself.
 
 `landingsForMonth` gives **one slot per landing**. An `incomeLog` entry tagged with `landingIndex` claims that slot; untagged entries fill the earliest unclaimed slots in creation order. **More entries than landings is allowed** — a bonus counts as received income with no slot to tick. A `landingIndex` of -1 means “belongs to no pay day” and never fills a slot.
 
@@ -227,6 +227,8 @@ That claim is a testable invariant. Treat any breakdown that does not sum to the
 Every add, edit and delete of a transaction goes through `BudgetEngine.changeTransactions(s, { add, edit, remove, bills, noTick, learn })`, reached from the UI by `writeTransactions`. It returns one patch with everything that has to move together: the transactions, debt balances, bill ticks, learned merchants and rollovers. **Do not write `transactions` from a screen directly.** The exception is CLEAR LOG, which is a fresh start and leaves debts and rollovers alone.
 
 Debt balances: a payment lowers one, and a purchase on a linked card raises it. A typed balance (`balanceSet`) already holds everything up to that moment, so the balance is always counted again from there, in the order entries were logged. A debt whose balance has not been typed since V63 has no such starting point: changes apply to it directly, only purchases dated today are added, and its card asks the user to type the balance once.
+
+A refund is a transaction with an amount below zero. On debit it goes back in the balance; on a card it comes off the newest unpaid purchases in its category, then the oldest of anything (`openCredit`). It never ticks a bill, and matching compares signed amounts so it is not taken for the purchase it refunds.
 
 ### 4.11 Two phones, one document
 

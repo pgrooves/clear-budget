@@ -186,11 +186,10 @@ module.exports = function run() {
     t.is("clamped to the last day August has", moved.date, "2026-08-31");
   }
 
-  t.section("Every cadence is offered, and none of them is quarterly");
+  t.section("Every cadence is offered, quarterly and yearly included");
   {
-    t.is("four choices", B.BILL_FREQUENCIES.length, 4);
-    t.is("ending at monthly", B.BILL_FREQUENCIES[B.BILL_FREQUENCIES.length - 1].id, "monthly");
-    t.is("an unknown frequency falls back to monthly", B.billFrequency({ frequency: "yearly" }).id, "monthly");
+    t.is("the same choices as income", B.BILL_FREQUENCIES.map(f => f.id).join(), "weekly,biweekly,semimonthly,monthly,quarterly,yearly");
+    t.is("an unknown frequency falls back to monthly", B.billFrequency({ frequency: "nonsense" }).id, "monthly");
     t.is("as does none at all", B.billFrequency({}).id, "monthly");
   }
 

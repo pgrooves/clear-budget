@@ -21,7 +21,7 @@ const suites = [
   "./exact-money.test",
   "./real-dates.test",
   "./month-end.test",
-  "./ledger.test", "./sync.test",
+  "./ledger.test", "./sync.test", "./refunds-rare.test",
   "./anon-export.test"
 ];
 
