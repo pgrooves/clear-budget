@@ -295,7 +295,6 @@ module.exports = function run() {
     const holes = v => v === undefined || (v && typeof v === "object" && Object.keys(v).some(k => holes(v[k])));
     t.is("no undefined values, which the database refuses", holes(patch), false);
     t.is("the household passed in is untouched", s.transactions[0].pending && s.debts[0].balance, 1000);
-    t.ok("a plain purchase goes out as an append", B.changeTransactions(s, { add: [buy("y", "2026-08-20", 5)] }).appended);
   }
 
   return t.report();

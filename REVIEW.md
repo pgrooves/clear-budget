@@ -51,9 +51,9 @@ Do not propose bank sync, open-banking APIs, forecasting beyond the existing wal
 
 ## 3. The codebase, as it actually is
 
-Single file. `index.html`, ~15,900 lines. Vanilla JS, embedded CSS. **No build step, no bundler, no framework, no npm.** The tests are plain Node scripts; see section 6. Firebase Firestore via **compat CDN scripts** (v10.12.0) — never modular imports. Hosted on GitHub Pages; also opens over `file://`. Offline persistence on (`enablePersistence({ synchronizeTabs: true })`).
+Single file. `index.html`, ~16,200 lines. Vanilla JS, embedded CSS. **No build step, no bundler, no framework, no npm.** The tests are plain Node scripts; see section 6. Firebase Firestore via **compat CDN scripts** (v10.12.0) — never modular imports. Hosted on GitHub Pages; also opens over `file://`. Offline persistence on (`enablePersistence({ synchronizeTabs: true })`).
 
-Six top-level modules, in file order:
+Seven top-level modules, in file order:
 
 |Module        |Responsibility                                                                                                                                     |
 |--------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -62,9 +62,10 @@ Six top-level modules, in file order:
 |`BudgetEngine`|**Pure.** All budget math, the cash-flow walk, and the explanation layer. Also `changeTransactions`, the one way the ledger is changed (4.10). ~2,800 lines; by far the highest-risk module.                            |
 |`DebtEngine`  |**Pure.** `project(debts, opts)`, `simulate` (legacy shim), `principalSplit`, `extraNeededForMonths`, `isRevolving`, `applyChanges` (what ledger entries do to a balance)                               |
 |`ImportEngine`|**Pure.** CSV/text parsing, merchant normalization, duplicate detection, recurrence detection                                                      |
+|`SyncEngine`  |**Pure.** What a save sends and how the document is read back (4.11)                                                                                 |
 |`UI`          |All rendering and event binding                                                                                                                    |
 
-**The three engines are deliberately DOM-free** so the logic can be lifted into SwiftUI later. Any proposal that puts DOM access into an engine is rejected on sight.
+**The engines are deliberately DOM-free** so the logic can be lifted into SwiftUI later. Any proposal that puts DOM access into an engine is rejected on sight.
 
 **`HANDOFF.md` is stale.** It describes V33 at ~6,860 lines and a Safe To Spend model that no longer exists. Read it for history and intent only. **The code is the only truth.** Where this prompt and the code disagree, the code wins and the disagreement is itself a finding.
 
@@ -81,7 +82,8 @@ Tabs: `dashboard · log · bills · debts`, plus Settings. `currentTab` defaults
 ### Firestore document shape — `households/{code}`
 
 ```
-settings          { mode, names[], tithePercent, titheEnabled, debtStrategy, exampleFramework }
+settings          { mode, names[], tithePercent, titheEnabled, debtStrategy, exampleFramework,
+                    listOrder: { field: [ids] } }           // order of lists whose rows were edited
 income[]          { id, label, amount, dueDateOfMonth, frequency, secondDay,
                     nextDate, nextDateSetOn, priorDate }     // real dates, weekly/biweekly only
 bills[]           { id, label, amount, dueDateOfMonth, frequency, category: "bill"|"savings",
@@ -104,7 +106,8 @@ billAmounts       { "YYYY-MM": { occurrenceKey: amount } }   // usage-based over
 billOccEdits      { "YYYY-MM": { occurrenceKey: { day, note } } }
 incomeLandingEdits { "YYYY-MM": { landingKey: { amount, day, note } } }
 carryOver         { "YYYY-MM": { bills: { key: { billId, label, amount, date } },
-                    mins: { debtId: { label, amount } }, tithePercent } }  // written as a month closes
+                    mins: { debtId: { label, amount } }, tithePercent,
+                    spent: { categoryId: amount } } }  // written as a month closes
 creditFrom        "YYYY-MM"                    // first month whose card spending stays owed
 balanceChecks[]   { id, date, amount, createdAt, source }    // observed bank balances
 categoryFunding   { "YYYY-MM": { categoryId: amount } }      // NOT in buildDefaultData; lazily created
@@ -225,6 +228,16 @@ Every add, edit and delete of a transaction goes through `BudgetEngine.changeTra
 
 Debt balances: a payment lowers one, and a purchase on a linked card raises it. A typed balance (`balanceSet`) already holds everything up to that moment, so the balance is always counted again from there, in the order entries were logged. A debt whose balance has not been typed since V63 has no such starting point: changes apply to it directly, only purchases dated today are added, and its card asks the user to type the balance once.
 
+### 4.11 Two phones, one document
+
+Screens hand whole lists and maps to `DataService.update`, and `SyncEngine.plan` compares them with what this phone last saw and sends only the difference: rows out (`arrayRemove`), rows in (`arrayUnion`), map entries set or removed by `FieldPath`. Sending a whole list lets a phone that was out of signal wipe out everything the other one did meanwhile.
+
+- `SyncEngine.tidy` reads the document back: one version of each row (the last saved), lists in `settings.listOrder`, and every dated debt balance counted from the ledger (`DebtEngine.recounted`). **The `balance` stored on a dated debt can be out of date; the one the app shows is not.** Read households through `DataService.get()`.
+- A new top-level list or map must be added to `LISTS` or `MAPS` in `SyncEngine`, or it is saved whole.
+- Ticks on a paycheck or a minimum carry an id that says what was ticked, so the same tick on two phones is one entry.
+- A save that stays unconfirmed while the phone is connected makes it reconnect (`watchConfirm`); the library otherwise goes on showing its old copy.
+- The month change is shown at once but saved only when what the phone holds is what the server holds, with nothing waiting to be sent (`DataService.rollMonth`). `carryOver[month].spent` records what the rollovers were worked out from, so a purchase that arrives after its month was closed still comes off them (`lateSpendingPatch`).
+
 -----
 
 ## 5. What to audit
@@ -238,7 +251,7 @@ Debt balances: a payment lowers one, and a purchase on a linked card raises it. 
 - **Degenerate states.** No anchor at all; a stale anchor months old; zero income; income with no `dueDateOfMonth`; a `frequency` string that matches nothing; more `incomeLog` entries than landings; a debt whose minimum is below its monthly interest; `extraForDebt` negative; a category funded past its target; `currentMonth` in the future or malformed; an empty household straight out of `buildDefaultData`.
 - **`categoryFunding` is absent from `buildDefaultData`.** Confirm every read path tolerates it being undefined and every write path creates it correctly.
 - **Cross-surface consistency.** The same figure appears on the Log hero, the Dashboard, the shortfall overlays, the print report, and the anonymized export. Confirm all of them read `BudgetEngine`, not a local recomputation that has drifted.
-- **Firestore write safety.** `arrayUnion` for appends; read-modify-write clone-the-whole-map for `billsPaid`, `billAmounts`, `categoryFunding`, `monthlyRollover`. A partial nested patch destroys sibling months.
+- **Firestore write safety.** `SyncEngine.plan` turns whole lists and maps into the smallest set of changes. Check that a new kind of save survives two phones, with one of them offline (`tests/sync.test.js`).
 - **Runtime dependency.** `tesseract.js` is lazily fetched from `cdn.jsdelivr.net` for non-iOS receipt scanning. Note the availability, privacy, and offline implications; do not remove it without approval.
 - **Dialogs.** ~27 `alert()` and 3 `confirm()` calls remain. Relevant to UX and to any future native packaging; report, don’t rewrite.
 
@@ -349,8 +362,8 @@ Then STOP. Do not implement. Do not assume approval. Do not proceed to the next 
 1. The swipe carousel’s scrollable-ancestor walk must stop before `body` / `html` / `#root` — `body` legitimately has `scrollWidth > clientWidth`, and walking that far kills every gesture.
 1. `requestAnimationFrame` stops in hidden tabs. Any new rAF animation needs the existing `visibilitychange` treatment or it freezes mid-flight.
 1. Never use a stale rAF id as an “is running” flag; clear the handle at the top of the callback.
-1. Array appends **must** use `arrayUnion` (`DataService.appendTxns`). Rebuilding and sending the whole array silently loses a transaction when two phones write at once. Edits and deletes still require read-modify-write.
-1. Month-keyed maps are read-modify-write: clone the whole map, mutate the month key, send the whole map.
+1. Every save goes through `DataService.update`, which sends only the difference (4.11). Never call `set` or `update` on the document directly.
+1. Build patches from the `s` the screen was drawn with: clone the list or map, change it, pass the whole thing. The comparison is what makes that safe.
 1. **Firestore silently rejects field names matching `/^__.*__$/`.** This is why the tithe key is `"tithe"`. Any new synthetic key must avoid that shape.
 1. Firestore rules do not cascade into subcollections. Any move to subcollections needs new rules published first or the app breaks completely.
 1. Rules currently deny `list` and `delete`. That denial of `list` is what prevents household enumeration. Do not weaken it.

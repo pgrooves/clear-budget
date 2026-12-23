@@ -8,7 +8,9 @@
 const RealDate = Date;
 
 function setToday(iso) {
-  const base = new RealDate(iso + "T12:00:00Z");
+  // Noon where the tests are run. Pinned to noon in London it was already
+  // tomorrow in Auckland.
+  const base = new RealDate(iso + "T12:00:00");
   global.Date = class extends RealDate {
     constructor(...args) { return args.length ? new RealDate(...args) : new RealDate(base); }
     static now() { return base.getTime(); }

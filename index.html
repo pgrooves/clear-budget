@@ -951,7 +951,7 @@
 
 // Build version. Surfaced in Settings > HOUSEHOLD so a stale cache is diagnosable.
 // Bump every round.
-const APP_VERSION = "V63";
+const APP_VERSION = "V64";
 
 /* ============================================================
    FIREBASE INIT
@@ -1121,6 +1121,8 @@ const DataService = (() => {
   const HOUSEHOLD_KEY = "clear_household_id";
   let unsub = null;
   let currentDoc = null;
+  let storedDoc = null; // exactly as the server has it; see SyncEngine
+  let live = false;     // true once what we hold is what the server holds
   let currentId = null;
   const dataListeners = [];
   const errorListeners = [];
@@ -1147,6 +1149,9 @@ const DataService = (() => {
     try { localStorage.removeItem(HOUSEHOLD_KEY); } catch (e) {}
     if (unsub) { try { unsub(); } catch (e) {} unsub = null; }
     currentDoc = null;
+    storedDoc = null;
+    live = false;
+    watchConfirm(false);
     currentId = null;
   }
   function onData(fn) { dataListeners.push(fn); }
@@ -1154,14 +1159,45 @@ const DataService = (() => {
   function emit(doc) { dataListeners.forEach(f => { try { f(doc); } catch (e) { console.warn(e); } }); }
   function emitErr(e) { errorListeners.forEach(f => { try { f(e); } catch (er) { console.warn(er); } }); }
 
+  /* Connected, but something we saved is never confirmed. The library then goes
+     on showing the copy it had, without what the other phone saved meanwhile,
+     until somebody saves again. Reconnecting makes it ask. Waits longer each
+     time, so a slow connection isn't dropped over and over. */
+  let confirmTimer = null, confirmWait = 6000;
+  function watchConfirm(waiting) {
+    clearTimeout(confirmTimer);
+    confirmTimer = null;
+    if (!waiting) { if (live) confirmWait = 6000; return; }
+    confirmTimer = setTimeout(() => {
+      confirmWait = Math.min(confirmWait * 2, 120000);
+      db.disableNetwork().then(() => db.enableNetwork()).catch(e => console.warn("reconnect failed", e));
+    }, confirmWait);
+  }
+
   function subscribe(id) {
     if (!db) { emitErr(new Error("firestore unavailable")); return; }
     if (unsub) { try { unsub(); } catch (e) {} }
     currentId = id;
     try {
-      unsub = db.collection("households").doc(id).onSnapshot(
+      let first = true;
+      // With metadata, so we hear when the saved copy has been checked against
+      // the server even if nothing in it was out of date.
+      unsub = db.collection("households").doc(id).onSnapshot({ includeMetadataChanges: true },
         snap => {
-          currentDoc = snap && snap.exists ? snap.data() : null;
+          const stored = snap && snap.exists ? snap.data() : null;
+          const wasLive = live;
+          // While something of ours is still on its way, "from the server" can
+          // be last week's copy with our change on top.
+          const about = (snap && snap.metadata) || {};
+          live = !about.fromCache && !about.hasPendingWrites;
+          watchConfirm(!about.fromCache && !!about.hasPendingWrites);
+          if (!first && SyncEngine.same(stored, storedDoc)) {
+            if (live && !wasLive && rollNeeded(stored)) emit(currentDoc);
+            return;
+          }
+          first = false;
+          storedDoc = stored;
+          currentDoc = viewOf(stored);
           emit(currentDoc);
         },
         err => {
@@ -1175,23 +1211,59 @@ const DataService = (() => {
     }
   }
 
-  function get() { return currentDoc; }
+  /* What the app shows: the document read by SyncEngine, moved on to today's
+     month if nobody has saved that yet. The move is only shown until the
+     server has been heard from (see rollMonth). Worked out from a copy saved
+     days ago and sent straight off, it closed last month without whatever the
+     other phone had logged since. */
+  function viewOf(stored) {
+    const doc = SyncEngine.tidy(stored);
+    const next = doc && BudgetEngine.autoAdvancePatch(doc);
+    return next ? { ...doc, ...next } : doc;
+  }
+  function get() {
+    // Left open past midnight on the last of the month.
+    if (currentDoc && currentDoc.currentMonth < Util.currentMonthYM()) currentDoc = viewOf(storedDoc);
+    return currentDoc;
+  }
+  const rollNeeded = stored => !!stored && !!(BudgetEngine.autoAdvancePatch(stored) || BudgetEngine.lateSpendingPatch(stored));
+  // Saves the month change, once what we hold is what the server holds.
+  // Resolves to { from, to }, or null when there is nothing to do yet.
+  function rollMonth() {
+    const doc = live ? SyncEngine.tidy(storedDoc) : null;
+    const patch = doc && (BudgetEngine.autoAdvancePatch(doc) || BudgetEngine.lateSpendingPatch(doc));
+    if (!patch) return null;
+    return send(patch, doc).then(() => ({ from: doc.currentMonth, to: patch.currentMonth || doc.currentMonth }));
+  }
   function getId() { return currentId; }
 
   function set(data) {
     if (!db || !currentId) return Promise.reject(new Error("no household"));
     return db.collection("households").doc(currentId).set(data);
   }
-  function update(patch) {
+  // Sends only what the patch changes, not the lists and maps it came in, so
+  // two phones saving at once keep each other's work. See SyncEngine.
+  function update(patch) { return send(patch, currentDoc); }
+  function send(patch, base) {
     if (!db || !currentId) return Promise.reject(new Error("no household"));
-    return db.collection("households").doc(currentId).update(patch);
+    const ref = db.collection("households").doc(currentId);
+    const plan = SyncEngine.plan(base, storedDoc, patch);
+    const F = firebase.firestore, FV = F.FieldValue;
+    const args = [];
+    const put = (path, value) => args.push(new F.FieldPath(...path), value);
+    plan.add.forEach(a => put([a.field], FV.arrayUnion(...a.rows)));
+    plan.set.forEach(x => put(x.path, x.value));
+    plan.unset.forEach(path => put(path, FV.delete()));
+    if (!plan.drop.length) return args.length ? ref.update(...args) : Promise.resolve();
+    // Taking a row out and putting its new version in are two steps on the same
+    // list, which one update can't hold. A batch is still all or nothing.
+    const batch = db.batch();
+    batch.update(ref, ...plan.drop.reduce((l, d) => l.concat([new F.FieldPath(d.field), FV.arrayRemove(...d.rows)]), []));
+    if (args.length) batch.update(ref, ...args);
+    return batch.commit();
   }
-  // Server-side array append for new transactions. Sending the whole rebuilt
-  // array meant two devices writing in the same instant would overwrite each
-  // other and silently lose one transaction; arrayUnion merges on the server so
-  // both survive. Only safe for ADDING — edits and deletes still need the
-  // read-modify-write / arrayRemove paths, since arrayUnion cannot replace an
-  // existing element.
+  // For adding to a list without having it to hand: sent as an append, which
+  // the server merges with whatever another phone added meanwhile.
   function appendTxns(txnOrArray) {
     const items = Array.isArray(txnOrArray) ? txnOrArray : [txnOrArray];
     return firebase.firestore.FieldValue.arrayUnion.apply(null, items);
@@ -1211,7 +1283,7 @@ const DataService = (() => {
 
   return {
     generateCode, getHouseholdId, setHouseholdIdLocal, clearHouseholdId,
-    subscribe, onData, onError, get, getId, set, update, appendTxns, checkExists
+    subscribe, onData, onError, get, getId, set, update, rollMonth, appendTxns, checkExists
   };
 })();
 
@@ -3673,7 +3745,7 @@ const BudgetEngine = (() => {
      So a change to a closed month's spending moves the rollovers after it by
      the same amount. A category cleared to $0 in the review stays cleared.
      Returns the whole monthlyRollover map, or null when nothing moves. */
-  function rolloverAfter(before, after, months) {
+  function rolloverAfter(before, after, months, wasSpent) {
     const from = months.filter(m => VALID_YM.test(m) && m < before.currentMonth).sort()[0];
     if (!from) return null;
     const map = { ...(before.monthlyRollover || {}) };
@@ -3683,7 +3755,7 @@ const BudgetEngine = (() => {
       const prev = Util.prevMonthYM(m);
       const forMonth = { ...map[m] };
       (before.spendingCategories || []).forEach(c => {
-        const was = categoryRemainingIn(before, c, prev);
+        const was = num(c.budgeted) + rolloverAmountIn(before, c.id, prev) - (wasSpent || categorySpentIn.bind(null, before))(c.id, prev);
         const now = categoryRemainingIn({ ...after, monthlyRollover: map }, c, prev);
         const stored = num(forMonth[c.id]);
         if (Math.abs(now - was) < 0.005 || (stored <= 0 && was > 0.004)) return;
@@ -3694,6 +3766,41 @@ const BudgetEngine = (() => {
       map[m] = forMonth;
     }
     return moved ? map : null;
+  }
+
+  // What each closed month had spent when its rollovers were last worked out.
+  function spentByCategory(s, month) {
+    const out = {};
+    (s.transactions || []).forEach(t => {
+      if (t && t.month === month && t.categoryId && t.categoryType !== "debt") out[t.categoryId] = cents(num(out[t.categoryId]) + num(t.amount));
+    });
+    return out;
+  }
+  // `carryOver` with that figure brought up to date for `months`, or null.
+  function closedSpending(s, transactions, months) {
+    const all = s.carryOver || {};
+    const mine = Array.from(new Set(months)).filter(m => m < s.currentMonth && all[m] && all[m].spent);
+    if (!mine.length) return null;
+    const next = { ...all };
+    mine.forEach(m => { next[m] = { ...all[m], spent: spentByCategory({ transactions }, m) }; });
+    return next;
+  }
+  /* A purchase made with no signal in August can arrive after the other phone
+     has closed August. Nothing on either phone changed it there, so what was
+     spent is compared with what the rollovers were worked out from. */
+  function lateSpendingPatch(s) {
+    const all = (s && s.carryOver) || {};
+    const months = Object.keys(all).filter(m => VALID_YM.test(m) && m < s.currentMonth && all[m] && all[m].spent);
+    const late = months.filter(m => {
+      const now = spentByCategory(s, m), then = all[m].spent;
+      return Object.keys({ ...now, ...then }).some(id => Math.abs(num(now[id]) - num(then[id])) > 0.004);
+    });
+    if (!late.length) return null;
+    const wasSpent = (id, m) => all[m] && all[m].spent ? num(all[m].spent[id]) : categorySpentIn(s, id, m);
+    const patch = { carryOver: closedSpending(s, s.transactions || [], late) };
+    const rolled = rolloverAfter(s, s, late, wasSpent);
+    if (rolled) patch.monthlyRollover = rolled;
+    return patch;
   }
 
   /* ---------- ONE WAY TO CHANGE THE LEDGER ----------
@@ -3708,9 +3815,8 @@ const BudgetEngine = (() => {
                       somewhere else, or of tithe,
                noTick: Set of ids whose bill is already dealt with,
                learn: remember the merchants filed under a bill here }
-     Returns { patch, appended }. When `appended` is true nothing already in the
-     ledger moved, so the caller can send patch.transactions as an append of
-     `added` rather than rewriting the list. */
+     Returns { patch, added, ticked }: what to save, the new rows as they went
+     in, and how many bills were ticked. */
   function changeTransactions(s, change) {
     const byId = new Map((s.transactions || []).filter(Boolean).map(t => [t.id, t]));
     const edits = [];
@@ -3788,12 +3894,12 @@ const BudgetEngine = (() => {
     edits.forEach(({ old, next }) => [old, next].forEach(t => { if (t && t.categoryId) months.push(String(t.month || "")); }));
     const rolled = rolloverAfter(s, { ...s, transactions: res.transactions }, months);
     if (rolled) patch.monthlyRollover = rolled;
+    const closed = closedSpending(s, res.transactions, months);
+    if (closed) patch.carryOver = closed;
 
     const ids = new Set((change.add || []).map(t => t.id));
     const added = res.transactions.filter(t => ids.has(t.id));
-    const kept = res.transactions.length - added.length === (s.transactions || []).length &&
-      (s.transactions || []).every((t, i) => t === res.transactions[i]);
-    return { patch, added, ticked, appended: added.length > 0 && kept };
+    return { patch, added, ticked };
   }
 
   /* What a statement already shows as paid or received, for items the wizard is
@@ -3886,7 +3992,7 @@ const BudgetEngine = (() => {
         if (remaining > 0) rollovers[c.id] = Math.round(remaining * 100) / 100;
       });
       mr[next] = rollovers;
-      carry[m] = monthEndCarry(s, m);
+      carry[m] = { ...monthEndCarry(s, m), spent: spentByCategory(s, m) };
       m = next;
     }
     const patch = { monthlyRollover: mr, carryOver: carry, currentMonth: real };
@@ -3989,7 +4095,7 @@ const BudgetEngine = (() => {
     nearestLanding, paycheckSlot, debtMinSchedule, missedMinimums, debtPaidToward, cardDebt, changeTransactions, settleFromStatement,
     fundedShare, fundingPlan, fundingPlanTotal,
     categoryTxns, uncategorizedTxns, uncategorizedSpent,
-    categorySpentIn, rolloverAmountIn, categoryRemainingIn, rolloverCandidate, autoAdvancePatch,
+    categorySpentIn, rolloverAmountIn, categoryRemainingIn, rolloverCandidate, autoAdvancePatch, lateSpendingPatch,
     totalDebt, targetDebt, debtOrder, debtStrategy, unpaidCredit, cashToCover,
     monthElapsed, monthDayInfo
   };
@@ -4300,8 +4406,8 @@ const DebtEngine = (() => {
      With a dated balance everything since then is counted again from the figure
      that was typed, in the order it was logged. That is what makes undoing the
      first of two payments right when the second one overpaid, since what the
-     second takes off depends on the first. It also means that if two phones
-     write at once and one balance is lost, the next change puts it right.
+     second takes off depends on the first. It is also what lets two phones
+     change the same debt at once; see recounted.
      A balance from before dates were kept has no starting point to replay from,
      so the change is applied to it directly. */
   function applyChanges(debts, txns, edits, chargedTo, today) {
@@ -4311,51 +4417,197 @@ const DebtEngine = (() => {
       if (e.old) swap.set(e.old.id, next); else if (next) added.push(next);
     });
     const touches = (t, d) => isPaymentOn(t, d) || isChargeOn(t, d) || (!!t && chargedTo(t) === d.id);
-    let list = (txns || []).map(t => t && swap.has(t.id) ? swap.get(t.id) : t).filter(Boolean).concat(added);
+    const list = (txns || []).map(t => t && swap.has(t.id) ? swap.get(t.id) : t).filter(Boolean).concat(added);
     const fresh = new Set(edits.map(e => e.next && e.next.id).filter(Boolean));
-    const stamp = (id, fields) => { list = list.map(t => t.id === id ? { ...t, ...fields } : t); };
+    const stamps = new Map();
     const out = (debts || []).map(d => {
       if (!d || !edits.some(e => touches(e.old, d) || touches(e.next, d))) return d;
+      if (isDated(d)) return { ...d, balance: recount(d, list, t => fresh.has(t.id) && chargedTo(t) === d.id, fresh, stamps) };
       let balance = Number(d.balance) || 0;
-      if (!isDated(d)) {
-        edits.forEach(({ old, next }) => {
-          if (isPaymentOn(old, d)) balance = undoPayment({ ...d, balance }, old);
-          if (isChargeOn(old, d)) balance = cents(Math.max(0, balance - (Number(old.debtAdded) || 0)));
-          if (!next) return;
-          const amount = Number(next.amount) || 0;
-          if (isPaymentOn(next, d)) {
-            stamp(next.id, { debtApplied: cents(Math.max(0, Math.min(balance, amount))) });
-            balance = cents(Math.max(0, balance - amount));
-          } else if (chargedTo(next) === d.id && (isChargeOn(old, d) || next.date === today)) {
-            stamp(next.id, { debtAdded: cents(amount), chargedDebtId: d.id });
-            balance = cents(balance + amount);
-          }
-        });
-        return { ...d, balance };
-      }
-      balance = Math.max(0, Number(d.balanceSet) || 0);
-      list.filter(t => isPaymentOn(t, d) || isChargeOn(t, d) || (fresh.has(t.id) && chargedTo(t) === d.id))
-        .sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0))
-        .forEach(t => {
-          const amount = cents(Number(t.amount) || 0), counts = sinceBalance(d, t);
-          if (isPaymentOn(t, d)) {
-            const applied = counts ? Math.max(0, Math.min(balance, amount)) : 0;
-            balance = cents(balance - applied);
-            if (counts || fresh.has(t.id)) stamp(t.id, { debtApplied: cents(applied) });
-          } else if (counts) {
-            balance = cents(balance + amount);
-            stamp(t.id, { debtAdded: amount, chargedDebtId: d.id });
-          }
-        });
+      edits.forEach(({ old, next }) => {
+        if (isPaymentOn(old, d)) balance = undoPayment({ ...d, balance }, old);
+        if (isChargeOn(old, d)) balance = cents(Math.max(0, balance - (Number(old.debtAdded) || 0)));
+        if (!next) return;
+        const amount = Number(next.amount) || 0;
+        if (isPaymentOn(next, d)) {
+          stamps.set(next.id, { debtApplied: cents(Math.max(0, Math.min(balance, amount))) });
+          balance = cents(Math.max(0, balance - amount));
+        } else if (chargedTo(next) === d.id && (isChargeOn(old, d) || next.date === today)) {
+          stamps.set(next.id, { debtAdded: cents(amount), chargedDebtId: d.id });
+          balance = cents(balance + amount);
+        }
+      });
       return { ...d, balance };
     });
-    return { debts: out, transactions: list };
+    return { debts: out, transactions: stamped(list, stamps) };
+  }
+  // A dated debt's balance: the figure typed, then everything since. `also`
+  // names purchases not yet marked as being on this debt, `fresh` the entries
+  // being saved now, and what each one did is left in `stamps`.
+  function recount(d, list, also, fresh, stamps) {
+    let balance = Math.max(0, Number(d.balanceSet) || 0);
+    list.filter(t => isPaymentOn(t, d) || isChargeOn(t, d) || also(t))
+      .sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0))
+      .forEach(t => {
+        const amount = cents(Number(t.amount) || 0), counts = sinceBalance(d, t);
+        if (isPaymentOn(t, d)) {
+          const applied = counts ? cents(Math.max(0, Math.min(balance, amount))) : 0;
+          balance = cents(balance - applied);
+          if (counts || fresh.has(t.id)) stamps.set(t.id, { debtApplied: applied });
+        } else if (counts) {
+          balance = cents(balance + amount);
+          stamps.set(t.id, { debtAdded: amount, chargedDebtId: d.id });
+        }
+      });
+    return balance;
+  }
+  const stamped = (list, stamps) => list.map(t => {
+    const st = t && stamps.get(t.id);
+    return st && Object.keys(st).some(k => t[k] !== st[k]) ? { ...t, ...st } : t;
+  });
+  /* Every dated balance, counted from the ledger as it stands. Run on whatever
+     arrives from the server, so a balance is right however many phones wrote to
+     the ledger, and in whatever order their changes got there. */
+  function recounted(debts, txns) {
+    const stamps = new Map(), none = new Set(), list = (txns || []).filter(Boolean);
+    const out = (debts || []).map(d => {
+      if (!d || !isDated(d)) return d;
+      const balance = recount(d, list, () => false, none, stamps);
+      return balance === d.balance ? d : { ...d, balance };
+    });
+    return { debts: out, transactions: stamped(txns || [], stamps) };
   }
 
   return {
-    project, simulate, applyPayment, withApplied, applyChanges, sinceBalance,
+    project, simulate, applyPayment, withApplied, applyChanges, recounted, sinceBalance, isDated,
     principalSplit, extraNeededForMonths, isRevolving
   };
+})();
+
+/* ============================================================
+   SYNC ENGINE — pure functions, no DOM
+   What a save sends, and how what comes back is read.
+
+   The household is one document, and every screen hands over whole lists and
+   whole maps. Sent like that, the last phone to save wins everything in them:
+   a purchase logged on one was gone once the other, out of signal at the time,
+   sent the list it had before. So a save is compared with what this phone last
+   saw, and only the difference goes out: rows to take out, rows to put in,
+   entries of a map to set or remove.
+   ============================================================ */
+const SyncEngine = (() => {
+  // Rows that carry an id. In the first three, order means nothing.
+  const LEDGER = ["transactions", "incomeLog", "balanceChecks"];
+  const LISTS = LEDGER.concat(["income", "bills", "spendingCategories", "debts", "creditCards", "banks", "importProfiles"]);
+  // How far into a map one entry sits: billsPaid[month][key] is two.
+  const MAPS = {
+    billsPaid: 2, billAmounts: 2, billOccEdits: 2, incomeLandingEdits: 2, categoryFunding: 2, monthlyRollover: 2,
+    carryOver: 2, merchantMap: 1, incomeMap: 1, billMap: 1
+  };
+  const isMap = v => !!v && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype;
+  function same(a, b) {
+    if (a === b) return true;
+    if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((x, i) => same(x, b[i]));
+    if (!isMap(a) || !isMap(b)) return false;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return ka.length === kb.length && ka.every(k => Object.prototype.hasOwnProperty.call(b, k) && same(a[k], b[k]));
+  }
+  const idOf = row => row && row.id != null && row.id !== "" ? String(row.id) : null;
+  const orderOf = (doc, field) => ((((doc || {}).settings || {}).listOrder || {})[field]) || [];
+  function inOrder(rows, order) {
+    if (!order.length) return rows;
+    const at = new Map(order.map((id, i) => [id, i]));
+    const pos = r => at.has(idOf(r)) ? at.get(idOf(r)) : order.length;
+    return rows.map((r, i) => [r, i]).sort((a, b) => pos(a[0]) - pos(b[0]) || a[1] - b[1]).map(x => x[0]);
+  }
+
+  /* Two phones changing one row at the same moment leave two versions of it.
+     The one saved last stands. A debt keeps the balance typed most recently
+     even so, since the other phone may have been changing something else. */
+  function newest(rows) {
+    const last = new Map();
+    rows.forEach((r, i) => { if (idOf(r)) last.set(idOf(r), i); });
+    if (rows.every((r, i) => !idOf(r) || last.get(idOf(r)) === i)) return rows;
+    return rows.map((r, i) => {
+      if (!idOf(r)) return r;
+      if (last.get(idOf(r)) !== i) return null;
+      const typed = rows.filter(x => idOf(x) === idOf(r) && Number(x.balanceSetAt) > 0)
+        .sort((a, b) => Number(b.balanceSetAt) - Number(a.balanceSetAt))[0];
+      return typed && typed !== r && typed.balanceSetAt !== r.balanceSetAt
+        ? { ...r, balanceSet: typed.balanceSet, balanceSetOn: typed.balanceSetOn, balanceSetAt: typed.balanceSetAt } : r;
+    }).filter(r => r !== null);
+  }
+  // The document as the app reads it: one of each row, lists in the order they
+  // were left in, and card and loan balances counted from the ledger.
+  function tidy(stored) {
+    if (!stored) return stored;
+    const doc = { ...stored };
+    LISTS.forEach(f => {
+      if (Array.isArray(doc[f])) doc[f] = LEDGER.includes(f) ? newest(doc[f]) : inOrder(newest(doc[f]), orderOf(stored, f));
+    });
+    if ((doc.debts || []).some(d => d && DebtEngine.isDated(d))) Object.assign(doc, DebtEngine.recounted(doc.debts, doc.transactions));
+    return doc;
+  }
+
+  // Nothing but the balance moved, on a debt whose balance is counted from the
+  // ledger. Saving it would only put this phone's copy of everything else on
+  // that debt over the other phone's.
+  const onlyRecounted = (a, b) => DebtEngine.isDated(b) && DebtEngine.isDated(a) && same({ ...a, balance: 0 }, { ...b, balance: 0 });
+
+  /* base: the document as the app sees it. stored: as the server sent it.
+     Returns { drop: [{ field, rows }], add: [{ field, rows }],
+               set: [{ path, value }], unset: [path] }. */
+  function plan(base, stored, patch) {
+    const out = { drop: [], add: [], set: [], unset: [] };
+    const doc = base || {}, raw = stored || {};
+    Object.keys(patch).forEach(field => {
+      const next = patch[field], prev = doc[field];
+      if (LISTS.includes(field) && Array.isArray(next) && (prev === undefined || Array.isArray(prev))) return list(field, prev || [], next);
+      if (MAPS[field] && isMap(next) && (prev === undefined || isMap(prev)) && safe(next, MAPS[field])) return entries([field], prev || {}, next, MAPS[field]);
+      out.set.push({ path: field.split("."), value: next });
+    });
+    return out;
+
+    function list(field, prev, next) {
+      const was = new Map(prev.filter(idOf).map(r => [idOf(r), r]));
+      const now = new Map(next.filter(idOf).map(r => [idOf(r), r]));
+      // Rows from before ids, or two that share one, can't be told apart.
+      if (was.size !== prev.length || now.size !== next.length) { if (!same(prev, next)) out.set.push({ path: [field], value: next }); return; }
+      const add = [], gone = new Set();
+      now.forEach((r, id) => {
+        const old = was.get(id);
+        if (old && (same(old, r) || (field === "debts" && onlyRecounted(old, r)))) return;
+        add.push(r);
+        if (old) gone.add(id);
+      });
+      was.forEach((r, id) => { if (!now.has(id)) gone.add(id); });
+      // Every version the server holds, not only the one on screen.
+      const rows = (raw[field] || []).filter(r => gone.has(idOf(r)));
+      if (rows.length) out.drop.push({ field, rows });
+      if (add.length) out.add.push({ field, rows: add });
+      if (LEDGER.includes(field)) return;
+      const left = prev.filter(r => !gone.has(idOf(r))).concat(add);
+      const want = next.map(idOf);
+      if (!same(inOrder(left, orderOf(raw, field)).map(idOf), want)) out.set.push({ path: ["settings", "listOrder", field], value: want });
+    }
+    function entries(path, prev, next, depth) {
+      Object.keys(next).forEach(k => {
+        if (same(prev[k], next[k])) return;
+        const there = isMap(prev[k]) && isMap(next[k]);
+        if (depth > 1 && there) entries(path.concat(k), prev[k], next[k], depth - 1);
+        // A month nobody has written to yet: by entry, in case somebody has.
+        else if (depth > 1 && prev[k] === undefined && isMap(next[k]) && Object.keys(next[k]).length) entries(path.concat(k), {}, next[k], depth - 1);
+        else out.set.push({ path: path.concat(k), value: next[k] });
+      });
+      Object.keys(prev).forEach(k => { if (!(k in next)) out.unset.push(path.concat(k)); });
+    }
+    // Firestore can't address these on their own.
+    function safe(map, depth) {
+      return Object.keys(map).every(k => k !== "" && !/^__.*__$/.test(k) && (depth < 2 || !isMap(map[k]) || safe(map[k], depth - 1)));
+    }
+  }
+
+  return { plan, tidy, same };
 })();
 
 /* ============================================================
@@ -4468,7 +4720,7 @@ function buildDefaultData(mode, names, withExamples, titheOn) {
 
     // What each closed month left unpaid, written as the month turns:
     // carryOver[month] = { bills: { key: { billId, label, amount, date } },
-    // tithePercent }. See BudgetEngine.monthEndCarry. creditFrom, added at the
+    // tithePercent, spent }. See BudgetEngine.monthEndCarry. creditFrom, added at the
     // first month change, is the month card spending began to stay owed.
     carryOver: {},
     // Dated observations of what the checking account actually held:
@@ -4505,23 +4757,63 @@ const ImportEngine = (() => {
   }
 
   // Parse a single date string. Returns ISO YYYY-MM-DD or null.
-  function parseDate(str, refYear, today) {
+  // Whole names or the usual short ones, so "MARKET 12" is not the 12th of March.
+  const MONTH = "(?=(?:JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUNE?|JULY?|AUG(?:UST)?|SEP(?:T|TEMBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)\\b)([A-Z]{3})[A-Z]*";
+  const MONTH_DAY = new RegExp("^" + MONTH + "\\.?\\s+(\\d{1,2})(?:,?\\s+(\\d{4}))?$");
+  const DAY_MONTH = new RegExp("^(\\d{1,2})[-\\s]" + MONTH + "\\.?[-\\s](\\d{4}|\\d{2})$");
+  // dayFirst: read 05/12/2026 as the 5th of December. See isDayFirst.
+  function parseDate(str, refYear, today, dayFirst) {
     if (!str) return null;
-    const s = String(str).trim().toUpperCase();
+    const s = String(str).trim().toUpperCase()
+      .replace(/[T\s]+\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?\s*([AP]M)?\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2})?$/, "");
+    const year = y => String(y).length === 2 ? "20" + y : String(y);
+    // A 13th month or a 30th of February is a misreading, not a date.
+    const real = (y, mo, d) => +mo >= 1 && +mo <= 12 && +d >= 1 && +d <= new Date(+y, +mo, 0).getDate()
+      ? `${y}-${pad2(+mo)}-${pad2(+d)}` : null;
+    const noYear = (mo, d) => {
+      if (!real(2024, mo, d)) return null;
+      const iso = resolveNoYear(+mo, +d, refYear, today).split("-");
+      return real(iso[0], iso[1], iso[2]);
+    };
     let m;
-    if ((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/))) return `${m[1]}-${pad2(m[2])}-${pad2(m[3])}`;
-    if ((m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/))) return `${m[3]}-${pad2(m[1])}-${pad2(m[2])}`;
-    if ((m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2})$/))) return `20${m[3]}-${pad2(m[1])}-${pad2(m[2])}`;
-    if ((m = s.match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/))) return `${m[3]}-${pad2(m[1])}-${pad2(m[2])}`;
-    if ((m = s.match(/^(\d{1,2})\/(\d{1,2})$/))) return resolveNoYear(Number(m[1]), Number(m[2]), refYear, today);
-    if ((m = s.match(/^([A-Z]{3})\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?$/)) && MON[m[1]]) {
-      if (m[3]) return `${m[3]}-${pad2(MON[m[1]])}-${pad2(m[2])}`;
-      return resolveNoYear(MON[m[1]], Number(m[2]), refYear, today);
+    if ((m = s.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})$/))) return real(m[1], m[2], m[3]);
+    if ((m = s.match(/^(20\d{2})(\d{2})(\d{2})$/))) return real(m[1], m[2], m[3]);
+    if ((m = s.match(/^(\d{1,2})([-\/.])(\d{1,2})\2(\d{4}|\d{2})$/))) {
+      const swap = m[2] === "." || dayFirst || (+m[1] > 12 && +m[3] <= 12);
+      return swap ? real(year(m[4]), m[3], m[1]) : real(year(m[4]), m[1], m[3]);
     }
-    if ((m = s.match(/^(\d{1,2})\s+([A-Z]{3})\.?\s+(\d{4})$/)) && MON[m[2]]) {
-      return `${m[3]}-${pad2(MON[m[2]])}-${pad2(m[1])}`;
+    if ((m = s.match(/^(\d{1,2})\/(\d{1,2})$/))) return dayFirst ? noYear(m[2], m[1]) : noYear(m[1], m[2]);
+    if ((m = s.match(MONTH_DAY))) {
+      return m[3] ? real(m[3], MON[m[1]], m[2]) : noYear(MON[m[1]], m[2]);
     }
+    if ((m = s.match(DAY_MONTH))) return real(year(m[3]), MON[m[2]], m[1]);
     return null;
+  }
+  // Are purchases the negative numbers here? Nearly every statement has more
+  // purchases than deposits, so whichever sign there is more of.
+  function purchasesNegative(amounts) {
+    const real = (amounts || []).filter(a => isFinite(a) && Math.abs(a) >= 0.005);
+    return real.filter(a => a < 0).length * 2 >= real.length;
+  }
+  // Some files keep money out and money in apart. Given the column picked for
+  // money out, the one holding money in, or null when there is only one.
+  function depositColumn(headers, picked) {
+    const out = /\b(debits?|withdrawals?|paid out|money out|charges?)\b/i, into = /\b(credits?|deposits?|paid in|money in|payments?)\b/i;
+    const name = i => String((headers || [])[i] || "").replace(/[_\-]/g, " ");
+    if (picked == null || !out.test(name(picked)) || into.test(name(picked))) return null;
+    const at = (headers || []).findIndex((h, i) => i !== picked && into.test(name(i)) && !out.test(name(i)) && !/\b(type|date|card|score|limit)\b/i.test(name(i)));
+    return at < 0 ? null : at;
+  }
+  // Does this column of dates put the day first? Only a 13th or later can say,
+  // so one row settles it for all of them.
+  function isDayFirst(values) {
+    let day = false, month = false;
+    (values || []).forEach(v => {
+      const m = String(v || "").trim().match(/^(\d{1,2})[-\/](\d{1,2})([-\/]|$)/);
+      if (m && +m[1] > 12) day = true;
+      if (m && +m[2] > 12) month = true;
+    });
+    return day && !month;
   }
 
   // Find the first date token in a line. Returns { iso, raw, index } or null.
@@ -4532,8 +4824,8 @@ const ImportEngine = (() => {
       /(\d{1,2}\/\d{1,2}\/\d{2})/,
       /(\d{1,2}-\d{1,2}-\d{4})/,
       /(\d{1,2}\/\d{1,2})(?!\d)/,
-      /([A-Z]{3})\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?/i,
-      /(\d{1,2})\s+([A-Z]{3})\.?\s+(\d{4})/i
+      new RegExp("\\b" + MONTH + "\\.?\\s+(\\d{1,2})(?!\\d)(?:,?\\s+(\\d{4}))?", "i"),
+      new RegExp("(\\d{1,2})\\s+" + MONTH + "\\.?\\s+(\\d{4})", "i")
     ];
     for (const p of patterns) {
       const m = line.match(p);
@@ -4592,21 +4884,84 @@ const ImportEngine = (() => {
       let v = parseFloat(intPart.replace(/,/g, "") + (decPart ? "." + decPart : ""));
       if (!isFinite(v)) continue;
       if (hasParen || minus || trailing) v = -Math.abs(v);
-      const raw = m[0];
-      results.push({ value: v, index: startIdx, len: raw.length, raw });
+      // "10.345 GAL" and "$3.299" a gallon are not 10.34 and 3.29.
+      if (/^\.?\d/.test(line.slice(startIdx + m[0].length))) {
+        re.lastIndex = startIdx + m[0].length + line.slice(startIdx + m[0].length).match(/^[.,\d]*/)[0].length;
+        continue;
+      }
+      // "12.50 CR" on a statement is money in, whatever its sign.
+      const side = line.slice(startIdx + m[0].length).match(/^\s?(CR|DR)\b/i);
+      const raw = m[0] + (side ? side[0] : "");
+      results.push({ value: v, index: startIdx, len: raw.length, raw, ...(side && /CR/i.test(side[1]) ? { credit: true } : {}) });
     }
     return results;
   }
 
+  // The three fields worth having off a receipt: what was paid, when, and where.
+  function parseReceiptText(raw) {
+    const lines = String(raw == null ? "" : raw).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    // Receipts put the name at the top. Take the first line carrying real words
+    // rather than a phone number or an address of digits.
+    const merchant = lines.find(l => (l.match(/[A-Za-z]/g) || []).length >= 3) || "";
+    let date = null;
+    for (const l of lines) {
+      const hit = findDate(l);
+      if (hit) { date = hit.iso; break; }
+    }
+
+    // What was handed over, what came back, and what was saved are all printed
+    // beside the word "total" somewhere, and none of them is what it cost.
+    const notCost = /\b(sub[\s-]?total|cash|tender(ed)?|change|sav(ed|ings?)|discounts?|points?|rewards?|coupons?)\b/i;
+    const isTotal = l => /\btotals?\b/i.test(l) && !notCost.test(l) &&
+      !/\btotal\s+(items?|qty|quantity)\b/i.test(l) &&
+      (!/\btax(es)?\b/i.test(l) || /\b(incl|with|after)/i.test(l));
+    const isDue = l => /\b(amount|balance|total)\s+(due|to\s+pay|paid)\b/i.test(l) && !notCost.test(l);
+    const moneyOn = i => {
+      const own = findAmounts(lines[i]);
+      // Some print the figure on the line below the word.
+      const amts = own.length ? own : (lines[i + 1] && !/[A-Za-z]/.test(lines[i + 1]) ? findAmounts(lines[i + 1]) : []);
+      const last = amts[amts.length - 1];
+      return last && Math.abs(last.value) >= 0.005 ? last.value : null;
+    };
+    const lastOf = test => {
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const v = test(lines[i]) ? moneyOn(i) : null;
+        if (v != null) return v;
+      }
+      return null;
+    };
+    let amount = lastOf(isTotal);
+    if (amount == null) amount = lastOf(isDue);
+    // No total at all: the largest amount is it far more often than not.
+    if (amount == null) {
+      lines.filter(l => !notCost.test(l)).forEach(l => findAmounts(l).forEach(a => {
+        if (amount == null || a.value > amount) amount = a.value;
+      }));
+    }
+    return {
+      amount: amount == null ? null : Math.abs(amount),
+      refund: amount != null && amount < 0,
+      date,
+      merchant: cleanDescription(merchant).toUpperCase().slice(0, 60)
+    };
+  }
+
   // A spreadsheet cell, which holds one amount and nothing else, so a bare
   // "-50" or "12.5" counts here even though it would not in running text.
-  function parseAmountCell(raw) {
-    const text = String(raw == null ? "" : raw).trim();
+  // `asBalance` keeps "CR" on a balance as money you have.
+  function parseAmountCell(raw, asBalance) {
+    const text = String(raw == null ? "" : raw).trim()
+      .replace(/(\d)['\u2019\u00a0\u202f\s](?=\d{3})/g, "$1").replace(/[\u2212\u2013]/g, "-");
+    // "1.234,56" and "12,50": a comma with one or two figures after it, last.
+    if (/^[^\d]*(\d{1,3}(\.\d{3})+|\d+),\d{1,2}[^\d]*$/.test(text)) {
+      const v = Util.parseMoney(text.replace(/[^\d.,]/g, ""));
+      return /^\s*\(.*\)\s*$/.test(text) || /-/.test(text) || (!asBalance && /\d\s?CR\b/i.test(text)) ? -v : v;
+    }
     const toks = findAmounts(text);
-    if (toks.length) return toks[0].value;
-    const t = text.replace(/[\u2212\u2013]/g, "-").replace(/[^0-9.\-]/g, "");
+    if (toks.length) return toks[0].credit && !asBalance ? -Math.abs(toks[0].value) : toks[0].value;
+    const t = text.replace(/[^0-9.\-]/g, "");
     const v = parseFloat(t);
-    return /\d-$/.test(t) ? -Math.abs(v) : v;
+    return /\d-$/.test(t) || /^\s*\(.*\)\s*$/.test(text) || (!asBalance && /\d\s?CR\b/i.test(text)) ? -Math.abs(v) : v;
   }
 
   // CSV parser: handles quoted fields, escaped quotes, CRLF/LF, BOM.
@@ -4771,7 +5126,7 @@ const ImportEngine = (() => {
       if (!allAmts.length) continue;
 
       const chosen = effAmountPos === "last" ? allAmts[allAmts.length - 1] : allAmts[0];
-      const txnAmt = chosen.value;
+      const txnAmt = chosen.credit ? -Math.abs(chosen.value) : chosen.value;
       // Belt and braces behind the zero filter on lineData: a row that somehow
       // still resolves to nothing moves no money and must not become an item.
       if (Math.abs(txnAmt) < 0.005) continue;
@@ -5331,7 +5686,7 @@ const ImportEngine = (() => {
   }
 
   return {
-    parseDate, findDate, findAmounts,
+    parseDate, isDayFirst, purchasesNegative, depositColumn, parseReceiptText, findDate, findAmounts,
     csvParse, parseAmountCell, textParse, closingBalanceOf, balanceChainScore,
     computePasteFingerprint, computeCsvFingerprint,
     normalizeMerchantKey, normalizeDescForCompare, cleanDescription,
@@ -5419,7 +5774,7 @@ const UI = (() => {
   // The custom payment as the projection needs it: a monthly figure, plus a
   // separate lump for the one-off case.
   function whatIfExtra() {
-    const amt = parseFloat(String(whatIf.amount).replace(/[^0-9.]/g, ""));
+    const amt = Math.abs(Util.parseMoney(whatIf.amount));
     if (!isFinite(amt) || amt <= 0) return { perMonth: 0, once: 0 };
     if (whatIf.freq === "once") return { perMonth: 0, once: amt };
     // By id, never by position — the list is ordered for the carousel and the
@@ -5610,7 +5965,7 @@ const UI = (() => {
       hasBalancePrompt: false, // paste: show running-balance question
       label: "",
       paymentType: "cash",
-      negativeIsPurchase: null, // null | true | false. Paste path auto-detects when unambiguous.
+      negativeIsPurchase: null, // null until answered; see learnNegative
       // Re-parse override controls (revealed by × SOMETHING'S WRONG).
       // These persist into the saved profile's lineFormat + fingerprint.
       somethingsWrong: false,
@@ -5795,13 +6150,10 @@ const UI = (() => {
   // Every screen that adds, edits or removes a transaction sends it through here.
   // What else has to move with it (a debt's balance, a bill's tick, last month's
   // rollover) is worked out in BudgetEngine.changeTransactions, where the tests
-  // can reach it. New rows still go out as an append when nothing older moved,
-  // so two phones logging at once don't overwrite each other.
+  // can reach it.
   async function writeTransactions(s, change, extra) {
     const res = BudgetEngine.changeTransactions(s, change);
-    const patch = { ...res.patch };
-    if (res.appended) patch.transactions = DataService.appendTxns(res.added);
-    await DataService.update({ ...patch, ...(extra || {}) });
+    await DataService.update({ ...res.patch, ...(extra || {}) });
     return res;
   }
 
@@ -6448,36 +6800,24 @@ const UI = (() => {
     }
   }
 
-  // Roll the budget month up to the calendar month, once, as soon as we have
-  // data. Runs from the render path because that is the one place guaranteed
-  // to see every snapshot; the write flips currentMonth so the patch comes
-  // back null forever after, and the in-flight flag stops a burst of renders
-  // firing the same write several times over.
+  // Save the move to the calendar month, once. Runs from the render path because
+  // that is the one place guaranteed to see every snapshot, and the in-flight
+  // flag stops a burst of renders firing the same write several times over. The
+  // screen is already on the new month; see DataService.viewOf.
   let advanceInFlight = false;
-  function maybeAdvanceMonth(s) {
-    // Released only once a snapshot actually shows the month has caught up,
-    // never on the write resolving. Those are different moments: the write is
-    // acknowledged by the server, the snapshot is what updates the data this
-    // function reads. Clearing it on the acknowledgement let the very next
-    // render recompute the same patch from the old month and write it again.
-    // Checking it here rather than in the callback also means the app can be
-    // left open across midnight on the last day of a month and still advance.
-    if (advanceInFlight && s && s.currentMonth === Util.currentMonthYM()) advanceInFlight = false;
+  function maybeAdvanceMonth() {
     if (advanceInFlight) return;
-    const patch = BudgetEngine.autoAdvancePatch(s);
-    if (!patch) return;
+    const saving = DataService.rollMonth();
+    if (!saving) return;
     advanceInFlight = true;
-    const from = s.currentMonth;
-    DataService.update(patch).then(() => {
+    saving.then(({ from, to }) => {
       // Rolling forward is silent but not hidden: say it happened and offer
       // the rollover review, since money was carried across on your behalf.
-      monthRollNotice = { from, to: patch.currentMonth, dismissed: false };
-      // advanceInFlight deliberately stays set; the guard above lifts it when
-      // the snapshot carrying the new month arrives.
+      if (from !== to) monthRollNotice = { from, to, dismissed: false };
+      advanceInFlight = false;
       render();
     }).catch(e => {
-      // Offline or a failed write: leave currentMonth alone and let the
-      // existing stale-month nudge do its job until the next attempt.
+      // A failed write: the next snapshot tries again.
       advanceInFlight = false;
       console.warn("month auto-advance failed", e);
     });
@@ -6564,7 +6904,7 @@ const UI = (() => {
     const s = DataService.get();
     if (!s) { renderLoading("SYNCING..."); return; }
     watchForPayoff(s);
-    maybeAdvanceMonth(s);
+    maybeAdvanceMonth();
     // NOTE: overlays must be synced on the settings path too — NEW MONTH is
     // launched from inside Settings, and an early return here used to skip the
     // overlay dispatch entirely so the overlay never appeared.
@@ -7450,10 +7790,10 @@ const UI = (() => {
           const inp = form.querySelector(`[data-landing-field="${f}"]`);
           return inp ? String(inp.value) : "";
         };
-        const amtRaw = val("amount").replace(/[^0-9.]/g, "");
+        const amount = Math.abs(Util.parseMoney(val("amount")));
         const dayRaw = val("day").replace(/[^0-9]/g, "");
         saveIncomeLanding(s, el.dataset.key, {
-          amount: amtRaw === "" ? null : parseFloat(amtRaw),
+          amount: isFinite(amount) ? amount : null,
           day: dayRaw === "" ? null : parseInt(dayRaw, 10),
           note: val("note")
         });
@@ -7757,6 +8097,10 @@ const UI = (() => {
       // balance that was typed, so today's becomes the one to count from.
       if ((s.debts || []).some(d => d && d.balanceSetOn)) {
         patch.debts = s.debts.map(d => d && d.balanceSetOn ? { ...d, ...typedBalance(d.balance) } : d);
+      }
+      if (s.carryOver) {
+        patch.carryOver = {};
+        Object.keys(s.carryOver).forEach(m => { const { spent, ...rest } = s.carryOver[m] || {}; patch.carryOver[m] = rest; });
       }
       const ticks = BudgetEngine.billsPaidWithoutTxns(s, (s.transactions || []).map(t => t && t.id));
       if (ticks) patch.billsPaid = ticks;
@@ -8201,6 +8545,12 @@ const UI = (() => {
     } catch (e) { alert("COULDN'T SAVE; CHECK CONNECTION"); console.warn(e); render(); }
   }
 
+  // An id that says what was ticked, so the same paycheck or minimum ticked on
+  // two phones before they hear from each other is one entry and not two.
+  function tickId(rows, id) {
+    return (rows || []).some(r => r && r.id === id) ? Util.uuid() : id;
+  }
+
   async function toggleIncomeCleared(s, incomeId, landingIndex) {
     const src = (s.income || []).find(i => i.id === incomeId);
     if (!src) return;
@@ -8228,7 +8578,7 @@ const UI = (() => {
         const today = Util.todayISO();
         const date = slot && slot.date < today ? slot.date : today;
         const entry = {
-          id: Util.uuid(),
+          id: tickId(log, "pay-" + s.currentMonth + "-" + incomeId + "-" + idx),
           incomeId: incomeId,
           landingIndex: idx,
           label: (src.label || "").toUpperCase().slice(0, 60),
@@ -8370,54 +8720,6 @@ const UI = (() => {
     return tesseractLoad;
   }
 
-  // Pull the three fields worth having off a receipt. Deliberately built on the
-  // import engine's own primitives: findAmounts already knows that a bare
-  // integer is a store id and not money, and parseDate already handles every
-  // format a receipt is likely to print.
-  function parseReceiptText(raw) {
-    const lines = String(raw == null ? "" : raw).split(/\r?\n/)
-      .map(l => l.trim()).filter(Boolean);
-
-    // Merchant: receipts put the name at the top. Take the first line carrying
-    // real words rather than a phone number or an address of digits.
-    let merchant = "";
-    for (const l of lines) {
-      if ((l.match(/[A-Za-z]/g) || []).length >= 3) { merchant = l; break; }
-    }
-
-    let date = null;
-    for (const l of lines) {
-      const hit = ImportEngine.findDate(l);
-      if (hit && hit.iso) { date = hit.iso; break; }
-    }
-
-    // Total: the last line that says TOTAL and carries money. Subtotals, item
-    // counts and savings lines all say "total" too, so they're excluded.
-    const isTotalLine = (l) =>
-      /\btotals?\b/i.test(l) &&
-      !/\bsub[\s-]?total\b/i.test(l) &&
-      !/\btotal\s+(items?|qty|quantity|savings?|discounts?|tax)\b/i.test(l);
-    let amount = null;
-    for (let i = lines.length - 1; i >= 0 && amount == null; i--) {
-      if (!isTotalLine(lines[i])) continue;
-      const amts = ImportEngine.findAmounts(lines[i]) || [];
-      if (amts.length) amount = amts[amts.length - 1].value;
-    }
-    // No TOTAL line found — fall back to the largest amount on the receipt,
-    // which is the total far more often than not.
-    if (amount == null) {
-      lines.forEach(l => (ImportEngine.findAmounts(l) || []).forEach(a => {
-        if (amount == null || a.value > amount) amount = a.value;
-      }));
-    }
-
-    return {
-      amount: amount == null ? null : Math.abs(amount),
-      date: date,
-      merchant: ImportEngine.cleanDescription(merchant).toUpperCase().slice(0, 60)
-    };
-  }
-
   // Same duplicate detection the spreadsheet and paste imports run, so a receipt
   // for something already logged is caught by the same rules. The one deliberate
   // difference: the bulk import skips a match silently, whereas here it's shown
@@ -8439,11 +8741,11 @@ const UI = (() => {
     if (!receiptScan) return;
     const text = String(receiptScan.text || "").trim();
     if (!text) { receiptScan.error = "NOTHING TO READ YET"; render(); return; }
-    const parsed = parseReceiptText(text);
+    const parsed = ImportEngine.parseReceiptText(text);
     if (parsed.amount == null) {
       receiptScan.error = "COULDN'T FIND A TOTAL. CHECK THE TEXT, OR TYPE THE AMOUNT IN YOURSELF AFTER TAPPING USE THESE DETAILS.";
     } else {
-      receiptScan.error = "";
+      receiptScan.error = parsed.refund ? "THIS LOOKS LIKE A REFUND. ONLY LOG IT IF YOU SPENT THE MONEY." : "";
     }
     receiptScan.parsed = {
       amount: parsed.amount == null ? "" : String(parsed.amount.toFixed(2)),
@@ -9157,9 +9459,9 @@ const UI = (() => {
       billAmt.select();
       const commit = () => {
         const key = billAmt.dataset.key;
-        const raw = String(billAmt.value).replace(/[^0-9.]/g, "");
+        const amount = Math.abs(Util.parseMoney(billAmt.value));
         billAmtEdit = null;
-        saveBillAmount(s, key, raw === "" ? null : parseFloat(raw));
+        saveBillAmount(s, key, isFinite(amount) ? amount : null);
       };
       billAmt.addEventListener("keydown", e => {
         if (e.key === "Enter") { e.preventDefault(); commit(); }
@@ -9187,10 +9489,10 @@ const UI = (() => {
           const inp = form.querySelector(`[data-occ-field="${f}"]`);
           return inp ? String(inp.value) : "";
         };
-        const amtRaw = val("amount").replace(/[^0-9.]/g, "");
+        const amount = Math.abs(Util.parseMoney(val("amount")));
         const dayRaw = val("day").replace(/[^0-9]/g, "");
         saveBillOccurrence(s, el.dataset.key, {
-          amount: amtRaw === "" ? null : parseFloat(amtRaw),
+          amount: isFinite(amount) ? amount : null,
           day: dayRaw === "" ? null : parseInt(dayRaw, 10),
           note: val("note")
         });
@@ -9240,7 +9542,7 @@ const UI = (() => {
     root.querySelectorAll("[data-action=save-tithe]").forEach(el => {
       el.addEventListener("click", async () => {
         formErrors.tithe = "";
-        const n = parseFloat(titheEdit.value);
+        const n = Util.parseMoney(titheEdit.value);
         if (!isFinite(n) || n < 0 || n > 100) {
           formErrors.tithe = "ENTER A NUMBER 0-100";
           render();
@@ -9621,7 +9923,7 @@ const UI = (() => {
     const month = date.slice(0, 7) < s.currentMonth ? date.slice(0, 7) : s.currentMonth;
     const isCouple = s.settings && s.settings.mode === "couple";
     const txn = {
-      id: Util.uuid(), date, month,
+      id: tickId(s.transactions, "min-" + target.month + "-" + target.debtId), date, month,
       amount: Math.round((answer.amount != null ? answer.amount : target.amount) * 100) / 100,
       categoryId: target.debtId, categoryType: "debt", note: "MINIMUM PAYMENT", paymentType: "cash",
       person: isCouple ? "JOINT" : ((s.settings.names && s.settings.names[0]) || "ME").toUpperCase(),
@@ -9806,7 +10108,7 @@ const UI = (() => {
     const minAmt = debtMinToPay(s, debt);
     const isCouple = s.settings && s.settings.mode === "couple";
     const txn = {
-      id: Util.uuid(),
+      id: tickId(s.transactions, "min-" + s.currentMonth + "-" + debtId),
       date: dateISO,
       amount: amount,
       categoryId: debtId,
@@ -10489,7 +10791,7 @@ const UI = (() => {
     }
     const balance = Util.parseMoney(f.balance) || 0;
     const min = Util.parseMoney(f.minimumPayment) || 0;
-    const rate = parseFloat(f.interestRate) || 0;
+    const rate = Util.parseMoney(f.interestRate) || 0;
     const linkCardId = (f.linkChoice === "yes" && f.pendingMatch) ? f.pendingMatch.targetId : null;
     const newDebt = {
       id: Util.uuid(),
@@ -12323,7 +12625,7 @@ const UI = (() => {
           balance: isFinite(newBal) ? newBal : d.balance,
           originalBalance: Number(d.originalBalance) || (isFinite(newBal) ? newBal : d.balance),
           minimumPayment: Util.parseMoney(values.minimumPayment) || 0,
-          interestRate: parseFloat(values.interestRate) || 0,
+          interestRate: Util.parseMoney(values.interestRate) || 0,
           // Blank stays unset so the bills list shows "-" rather than a made-up day.
           dueDateOfMonth: parseInt(values.dueDateOfMonth, 10) || null
         };
@@ -12443,6 +12745,7 @@ const UI = (() => {
     importFlow.askDate = null;
     importFlow.assumeDate = null;
     importFlow.pendingKept = 0;
+    importFlow.unread = 0;
     importFlow.detectedBalance = null;
     importFlow.choicePanelOpen = false;
     importFlow.autoMatchResult = null;
@@ -12679,9 +12982,6 @@ const UI = (() => {
       return;
     }
     importFlow.learn.hasBalancePrompt = false; // the chain check already settled this
-    const signs = importFlow.pasteItems.map(i => Math.sign(i.amount));
-    if (signs.every(x => x >= 0)) importFlow.learn.negativeIsPurchase = false;
-    else if (signs.every(x => x <= 0)) importFlow.learn.negativeIsPurchase = true;
     importFlow.stage = "learning";
     render();
   }
@@ -12729,10 +13029,6 @@ const UI = (() => {
     } else {
       // Learn mode
       importFlow.learn.hasBalancePrompt = parsed.structure.hasBalance;
-      // Auto-detect sign convention when unambiguous
-      const signs = parsed.items.map(i => Math.sign(i.amount));
-      if (signs.every(x => x >= 0)) importFlow.learn.negativeIsPurchase = false;
-      else if (signs.every(x => x <= 0)) importFlow.learn.negativeIsPurchase = true;
       importFlow.stage = "learning";
       render();
     }
@@ -12750,22 +13046,29 @@ const UI = (() => {
       label: importFlow.learn.label
     };
     const items = [];
+    const dayFirst = ImportEngine.isDayFirst(importFlow.csvRows.map(r => r && r[profile.dateColumn]));
+    const inColumn = ImportEngine.depositColumn(importFlow.csvHeaders, profile.amountColumn);
+    importFlow.unread = 0;
     for (const row of importFlow.csvRows) {
-      if (!row || !row.length) continue;
+      if (!row || !row.some(c => String(c || "").trim())) continue;
       const dateRaw = row[profile.dateColumn] || "";
       const amtRaw = row[profile.amountColumn] || "";
       const desc = row[profile.descriptionColumn] || "";
-      const iso = ImportEngine.parseDate(dateRaw);
-      if (!iso) continue;
-      const amount = ImportEngine.parseAmountCell(amtRaw);
-      if (!isFinite(amount)) continue;
+      const iso = ImportEngine.parseDate(dateRaw, null, null, dayFirst);
+      let amount = ImportEngine.parseAmountCell(amtRaw);
+      if (inColumn != null && !(Math.abs(amount) >= 0.005)) {
+        const got = Math.abs(ImportEngine.parseAmountCell(row[inColumn]));
+        if (got >= 0.005) amount = profile.negativeIsPurchase ? got : -got;
+      }
+      // Counted, so the review can say so instead of looking complete.
+      if (!iso || !isFinite(amount)) { importFlow.unread++; continue; }
       // Same rule as the screenshot parser: a zero row is a placeholder, not a
       // transaction, and importing it only makes a purchase look like two.
       if (Math.abs(amount) < 0.005) continue;
       // Only read when a balance column was mapped for this bank's layout.
       let runningBalance = null;
       if (profile.balanceColumn != null) {
-        const bal = ImportEngine.parseAmountCell(row[profile.balanceColumn]);
+        const bal = ImportEngine.parseAmountCell(row[profile.balanceColumn], true);
         if (isFinite(bal)) runningBalance = bal;
       }
       items.push({ date: iso, amount, description: desc, runningBalance });
@@ -12984,7 +13287,7 @@ const UI = (() => {
         return;
       }
     }
-    if (l.negativeIsPurchase == null) l.negativeIsPurchase = true;
+    l.negativeIsPurchase = learnNegative();
     const profile = {
       id: Util.uuid(),
       label,
@@ -13390,7 +13693,7 @@ const UI = (() => {
     const valOf = (p, f) => {
       const e = edits[p.id] || {};
       const v = e[f] != null ? e[f] : p[f];
-      const n = parseFloat(String(v).replace(/[^0-9.\-]/g, ""));
+      const n = Util.parseMoney(v);
       return isFinite(n) ? n : 0;
     };
     const income = (s.income || []).slice();
@@ -13645,6 +13948,7 @@ const UI = (() => {
         <thead><tr>${headerCells}</tr></thead>
         <tbody>${rowsHtml}</tbody>
       </table></div>
+      ${learnSignHtml()}
       ${renderAccountInfoBlock()}
       ${importFlow.error ? `<div class="text-danger meta" style="margin-top:12px;">${Util.esc(importFlow.error)}</div>` : ""}
       <button class="cta" style="margin-top:24px;" data-action="learning-continue">→ CONTINUE</button>
@@ -13668,14 +13972,7 @@ const UI = (() => {
         <button class="toggle ${l.balanceIsAmount===true?'active':''}" data-action="learn-balance" data-v="amount">NO; IT'S THE AMOUNT</button>
       </div>
     ` : "";
-    // Show negative-is-purchase only when the paste is ambiguous (mixed signs).
-    const signQ = l.negativeIsPurchase == null ? `
-      <div class="overlay-sub" style="margin-top:24px;">ARE PURCHASES SHOWN AS NEGATIVE NUMBERS?</div>
-      <div class="toggle-row">
-        <button class="toggle ${l.negativeIsPurchase===true?'active':''}" data-action="learn-sign" data-v="yes">YES</button>
-        <button class="toggle ${l.negativeIsPurchase===false?'active':''}" data-action="learn-sign" data-v="no">NO</button>
-      </div>
-    ` : "";
+    const signQ = learnSignHtml();
     // Effective override values displayed on the re-parse controls.
     const ov = l.override || {};
     const auto = importFlow.pasteStructure || { amountPos: "first", linesPerTxn: 1 };
@@ -13719,6 +14016,40 @@ const UI = (() => {
       ${importFlow.error ? `<div class="text-danger meta" style="margin-top:12px;">${Util.esc(importFlow.error)}</div>` : ""}
       <button class="cta" style="margin-top:24px;" data-action="learning-continue">→ CONTINUE</button>
     `;
+  }
+
+  // The sign question, answered with a guess until somebody answers it.
+  function learnAmounts() {
+    const l = importFlow.learn;
+    if (importFlow.kind !== "csv") return importFlow.pasteItems.map(i => Number(i.amount) || 0);
+    return l.amountColumn == null ? [] : importFlow.csvRows.map(r => ImportEngine.parseAmountCell((r || [])[l.amountColumn]));
+  }
+  function learnNegative() {
+    const said = importFlow.learn.negativeIsPurchase;
+    return said == null ? ImportEngine.purchasesNegative(learnAmounts()) : said;
+  }
+  function learnSignHtml() {
+    if (!learnAmounts().some(a => isFinite(a))) return "";
+    const neg = learnNegative();
+    const learn = "BANKS DISAGREE ON THIS. LOOK AT A PURCHASE IN YOUR FILE: IF IT HAS A MINUS SIGN, YES. GET IT THE WRONG WAY ROUND AND PURCHASES ARE SKIPPED AS DEPOSITS.";
+    return `
+      <div class="overlay-sub" style="margin-top:24px;">ARE PURCHASES SHOWN AS NEGATIVE NUMBERS?</div>
+      <div class="toggle-row">
+        <button class="toggle ${neg ? "active" : ""}" data-action="learn-sign" data-v="yes" data-learn="${learn}">YES</button>
+        <button class="toggle ${neg ? "" : "active"}" data-action="learn-sign" data-v="no" data-learn="${learn}">NO</button>
+      </div>`;
+  }
+  // A layout remembered the wrong way round, put right for good.
+  async function switchImportSign(s) {
+    const old = importFlow.matchedProfile;
+    if (!old) return;
+    const profile = { ...old, negativeIsPurchase: !old.negativeIsPurchase };
+    try {
+      await DataService.update({ importProfiles: (s.importProfiles || []).map(p => p.id === old.id ? profile : p) });
+    } catch (e) { alert("COULDN'T SAVE; CHECK CONNECTION"); console.warn(e); return; }
+    importFlow.matchedProfile = profile;
+    const now = DataService.get() || s;
+    if (importFlow.kind === "csv") goToReviewFromCsv(now); else goToReviewFromPaste(now);
   }
 
   function renderAccountInfoBlock() {
@@ -13773,6 +14104,11 @@ const UI = (() => {
         ? `<div class="overlay-sub text-success" style="opacity:0.85;" data-learn="EVERY ROW'S RUNNING BALANCE MATCHES THE ONE BELOW IT PLUS ITS OWN AMOUNT. THAT MEANS THE AMOUNTS WERE READ CORRECTLY — IT IS ARITHMETIC, NOT A GUESS.">✓ BALANCES CHECK OUT ACROSS EVERY ROW</div>`
         : `<div class="overlay-sub text-danger" style="opacity:0.9;" data-learn="THE RUNNING BALANCES DON'T ALL ADD UP, WHICH USUALLY MEANS AN AMOUNT WAS MISREAD OR A ROW IS MISSING. CHECK THE AMOUNTS BELOW AGAINST YOUR BANK BEFORE IMPORTING.">× SOME BALANCES DON'T ADD UP · CHECK THE AMOUNTS BELOW</div>`
     ) : "";
+    const signHtml = importFlow.matchedProfile && allRows.filter(r => r.isDeposit).length * 2 > allRows.length ? `
+      <div class="text-danger meta" style="margin-top:8px;">MOST OF THESE READ AS MONEY COMING IN.</div>
+      <button class="link" data-action="import-switch-sign" data-learn="SOME BANKS SHOW PURCHASES AS POSITIVE NUMBERS AND SOME AS NEGATIVE. IF THESE ARE THINGS YOU BOUGHT, SWITCH THEM AND CLEAR WILL REMEMBER IT FOR THIS ACCOUNT.">THEY ARE PURCHASES; SWITCH THEM →</button>` : "";
+    const unreadHtml = importFlow.unread ? `
+      <div class="text-danger meta" style="margin-top:8px;">${importFlow.unread} ROW${importFlow.unread === 1 ? "" : "S"} HAD NO DATE OR AMOUNT IN THE COLUMNS YOU PICKED AND ${importFlow.unread === 1 ? "IS" : "ARE"} NOT IN THIS LIST. CHECK THEM IN THE FILE AND LOG ANY THAT MATTER BY HAND.</div>` : "";
     const pendingHtml = importFlow.pendingKept ? `
       <div class="overlay-sub" style="opacity:0.7;" data-learn="PENDING TRANSACTIONS HAVEN'T POSTED AT THE BANK YET, BUT THE MONEY IS ALREADY SPENT, SO THEY COUNT AGAINST SAFE TO SPEND FROM THE DAY THEY WERE SWIPED. WHEN THE POSTED VERSION TURNS UP IN A LATER IMPORT IT UPDATES THE SAME ROW — WITH THE FINAL AMOUNT AND DATE — INSTEAD OF ADDING A SECOND ONE.">${importFlow.pendingKept} PENDING ROW${importFlow.pendingKept === 1 ? "" : "S"} INCLUDED · COUNTED FROM THE DAY THEY WERE SWIPED</div>` : "";
     const choicePanel = importFlow.choicePanelOpen ? `
@@ -13796,6 +14132,8 @@ const UI = (() => {
       ${chainHtml}
       ${pendingHtml}
       ${offMonthHtml}
+      ${unreadHtml}
+      ${signHtml}
       <div style="margin-top:16px;">${rowsHtml}</div>
       ${olderCount > 0 || importFlow.showOlder ? `
         <button class="link" style="margin-top:16px;" data-action="toggle-older">${importFlow.showOlder ? "× HIDE OLDER" : `→ SHOW OLDER TRANSACTIONS (${olderCount})`}</button>
@@ -14021,6 +14359,7 @@ const UI = (() => {
       importFlow.learn.override.amountPos = isAmount ? "last" : "first";
       render();
     }));
+    q("[data-action=import-switch-sign]").forEach(el => el.addEventListener("click", () => switchImportSign(s)));
     q("[data-action=learn-sign]").forEach(el => el.addEventListener("click", () => {
       importFlow.learn.negativeIsPurchase = (el.dataset.v === "yes");
       render();
@@ -14702,7 +15041,7 @@ const UI = (() => {
     Object.keys(f.savings || {}).forEach(id => {
       const row = f.savings[id];
       if (!row || !row.on) return;
-      const amt = parseFloat(String(row.amount).replace(/[^0-9.]/g, ""));
+      const amt = Math.abs(Util.parseMoney(row.amount));
       if (!isFinite(amt) || amt <= 0) { badAmount = true; return; }
       paidMonth[id] = {
         paid: true, paidDate,
@@ -14732,7 +15071,7 @@ const UI = (() => {
     // Balances get typed with dollar signs and thousands separators far more
     // often than purchase amounts do, so strip anything that isn't part of the
     // number. A negative is legitimate — an overdrawn account is a real state.
-    const amount = parseFloat(String(f.amount).replace(/[^0-9.\-]/g, ""));
+    const amount = Util.parseMoney(f.amount);
     if (!isFinite(amount)) { f.error = "ENTER A VALID BALANCE"; render(); return; }
     const date = String(f.date || "").trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || isNaN(new Date(date + "T00:00:00"))) {
